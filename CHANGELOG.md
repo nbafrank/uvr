@@ -81,6 +81,15 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **`uvr r pin --global` sets a per-user default R, and `UVR_R_VERSION`
+  overrides the R for every command** (#329). The closest thing was a
+  `~/.r-version`, which beat project constraints and was not seen outside
+  `$HOME`. The global pin lives in `~/.config/uvr/.r-version` (`XDG_CONFIG_HOME`
+  is honoured; `%APPDATA%\uvr` on Windows), applies where no project pin does,
+  and is used only if it satisfies the project's or script's constraint.
+  `UVR_R_VERSION` goes above the project pin, for a CI matrix that must not edit
+  the committed pin. `uvr r find` and `uvr doctor` say which rule selected the
+  R.
 
 ## v0.4.8 (2026-10-22)
 
