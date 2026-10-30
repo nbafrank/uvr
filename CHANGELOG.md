@@ -81,9 +81,11 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
-- **README Rationale now notes `ir` and `rpx`** (#126). Each note uses only
-  the tool's own README and repository data. The feature matrix does not
-  change.
+- **README Rationale now notes `ir` and `rpx`** (#126). Each note uses the
+  tool's own README and repository data. The last sentence of the `ir` note
+  is a comparison with the "Standalone scripts" section of `uvr`'s README.
+  The line after the list now names `renv`, `pak`, `rv` and `rig`, not "all
+  of the above". The feature matrix does not change.
 
 ## v0.4.8 (2026-10-22)
 
