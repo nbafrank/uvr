@@ -81,6 +81,14 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **Source builds show that they are alive** (#272). Compiler lines from
+  `R CMD INSTALL` come on stdout, and uvr read only stderr for progress, so a
+  long build of a package such as stringi kept one static line for minutes. The
+  install bar now shows each source file as it compiles and a running elapsed
+  time. When the P3M index has packages but not the locked version, sync no longer
+  says "No binary repo"; it says that the locked version has no binary and that
+  the build can take many minutes. This makes the wait visible and does not
+  shorten it.
 
 ## v0.4.8 (2026-10-22)
 
