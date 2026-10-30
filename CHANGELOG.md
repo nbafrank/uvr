@@ -82,7 +82,8 @@ Pure tracking section — fixes and small features land here between tags.
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
 - **`uvr r pin --global` sets a per-user default R, and `UVR_R_VERSION`
-  overrides the R for every command** (#329). The closest thing was a
+  overrides the R for every command that selects one** (#329). The closest
+  thing was a
   `~/.r-version`, which beat project constraints and was not seen outside
   `$HOME`. The global pin lives in `~/.config/uvr/.r-version` (`XDG_CONFIG_HOME`
   is honoured; `%APPDATA%\uvr` on Windows), applies where no project pin does,
