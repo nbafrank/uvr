@@ -81,6 +81,12 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **A failed CRAN download reports its first error** (#332). When a source
+  download failed and the CRAN Archive retry failed too, the error gave only
+  the Archive's answer, a 404 for a current release, and hid the cause. Now
+  it gives both. A request that cannot connect (a refused connection or a
+  connect timeout) is tried up to three times, for package downloads and for
+  a first `PACKAGES.gz` fetch.
 
 ## v0.4.8 (2026-10-22)
 
