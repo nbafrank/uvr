@@ -76,6 +76,11 @@ Pure tracking section — fixes and small features land here between tags.
   every resolved dependency whether or not it is installed here, and exits 0:
   an image being built has none of it yet, so filtering against the current
   host is the wrong question. Linux-only, like the check it wraps.
+- **Dependency security updates:** `quinn-udp` 0.5.16 (RUSTSEC-2026-0538),
+  `url` 2.5.9 (RUSTSEC-2026-0592) and `rustix` 1.1.6 (RUSTSEC-2026-0486).
+- **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
+  Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
+  Rust 1.100's clippy.
 
 ## v0.4.8 (2026-10-22)
 

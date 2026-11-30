@@ -176,11 +176,7 @@ impl BuiltInfo {
             "windows" => "windows",
             _ => "unix",
         };
-        if self.os_family != expected_os_family {
-            return false;
-        }
-
-        true
+        self.os_family == expected_os_family
     }
 }
 
