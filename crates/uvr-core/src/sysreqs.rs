@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -583,10 +583,80 @@ fn package_query() -> Option<(&'static str, &'static [&'static str])> {
     }
 }
 
-fn query_installed(cmd: &str, args: &[&str], package: &str) -> Option<bool> {
+fn is_valid_package_name(package: &str) -> bool {
     // Names come from a remote catalog; one starting with `-` would reach
     // dpkg/rpm/apk as an option. No real package name does.
-    if package.is_empty() || package.starts_with('-') {
+    !package.is_empty() && !package.starts_with('-')
+}
+
+fn dpkg_status_is_installed(status: &str) -> bool {
+    // Debian Status is `<desired> <error> <state>` (e.g. `install ok installed`
+    // or `hold ok installed`). Packages in `config-files` or `unpacked` state
+    // are not usable as installed system dependencies.
+    let mut parts = status.split_whitespace();
+    let _desired = parts.next();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("ok"), Some("installed"), None)
+    )
+}
+
+/// Parse `dpkg-query -W -f='${Status}\t${Package}\t${Provides}\n'` output into
+/// the set of installed package names and their declared virtual `Provides:`
+/// targets (#323).
+fn parse_dpkg_installed(output: &str) -> HashSet<String> {
+    let mut installed = HashSet::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let Some(status) = fields.next() else {
+            continue;
+        };
+        if !dpkg_status_is_installed(status) {
+            continue;
+        }
+        let Some(pkg) = fields.next() else {
+            continue;
+        };
+        let pkg = pkg.trim();
+        if !pkg.is_empty() {
+            installed.insert(pkg.to_string());
+        }
+        if let Some(provides) = fields.next() {
+            for item in provides.split(',') {
+                // Provides entries may carry version clauses and architecture
+                // qualifiers, e.g. `libfreetype6-dev (= 2.13.2+dfsg-1build3)`
+                // or `python3-minimal:any (= 3.12)`.
+                let token = item.split('(').next().unwrap_or("").trim();
+                if token.is_empty() {
+                    continue;
+                }
+                installed.insert(token.to_string());
+                if let Some((base, _arch)) = token.split_once(':') {
+                    if !base.is_empty() {
+                        installed.insert(base.to_string());
+                    }
+                }
+            }
+        }
+    }
+    installed
+}
+
+fn query_dpkg_installed() -> Option<HashSet<String>> {
+    let output = std::process::Command::new("dpkg-query")
+        .args(["-W", r"-f=${Status}\t${Package}\t${Provides}\n"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(parse_dpkg_installed(&stdout))
+}
+
+fn query_installed(cmd: &str, args: &[&str], package: &str) -> Option<bool> {
+    if !is_valid_package_name(package) {
         return None;
     }
     std::process::Command::new(cmd)
@@ -600,13 +670,32 @@ fn query_installed(cmd: &str, args: &[&str], package: &str) -> Option<bool> {
 }
 
 pub(crate) fn has_installed_package(package: &str) -> bool {
+    if !is_valid_package_name(package) {
+        return false;
+    }
+    if which::which("dpkg-query").is_ok() {
+        return query_dpkg_installed().is_some_and(|installed| installed.contains(package));
+    }
     package_query().is_some_and(|(cmd, args)| query_installed(cmd, args, package) == Some(true))
 }
 
 /// Check which packages are missing on the system.
-/// RPM queries include declared virtual providers, not just exact package names.
+/// Both Debian (`dpkg-query`) and RPM (`rpm -q --whatprovides`) queries include
+/// declared virtual providers (`Provides:`), not just exact package names.
 /// If no supported package database is found, skip the check.
 pub fn filter_missing(packages: &[SysReq]) -> Vec<&SysReq> {
+    if packages.is_empty() {
+        return vec![];
+    }
+    if which::which("dpkg-query").is_ok() {
+        let Some(installed) = query_dpkg_installed() else {
+            return vec![];
+        };
+        return packages
+            .iter()
+            .filter(|req| is_valid_package_name(&req.package) && !installed.contains(&req.package))
+            .collect();
+    }
     let Some((cmd, args)) = package_query() else {
         debug!("No supported package manager (dpkg/rpm/apk) found, skipping sysreqs check");
         return vec![];
@@ -927,7 +1016,7 @@ mod tests {
     // Each test runs itself in a child with an isolated PATH, including on
     // hosts such as Arch that have none of the supported package databases.
     #[cfg(unix)]
-    fn with_fake_rpm(test: &str, script: &str) -> bool {
+    fn with_fake_pm(test: &str, bin_name: &str, script: &str) -> bool {
         use std::os::unix::fs::PermissionsExt;
         // Other unit tests change loader variables; inherit a stable snapshot.
         let _env = crate::env_vars::env_lock();
@@ -935,9 +1024,9 @@ mod tests {
             return true;
         }
         let dir = tempfile::tempdir().unwrap();
-        let rpm = dir.path().join("rpm");
-        std::fs::write(&rpm, script).unwrap();
-        std::fs::set_permissions(&rpm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = dir.path().join(bin_name);
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("sysreqs::tests::{test}"), "--nocapture"])
             .env("PATH", dir.path())
@@ -955,6 +1044,93 @@ mod tests {
             "child did not run sysreqs::tests::{test}"
         );
         false
+    }
+
+    #[cfg(unix)]
+    fn with_fake_rpm(test: &str, script: &str) -> bool {
+        with_fake_pm(test, "rpm", script)
+    }
+
+    #[test]
+    fn parse_dpkg_installed_includes_virtual_provides_and_ignores_uninstalled() {
+        // Real Ubuntu 24.04 (noble) case from #323: libfreetype6-dev is only a
+        // virtual Provides: of libfreetype-dev, not a standalone package.
+        let sample = "\
+install ok installed\tlibfreetype-dev\tlibfreetype6-dev (= 2.13.2+dfsg-1build3)\n\
+hold ok installed\tlibssl-dev\t\n\
+install ok installed\tpython3-dev\tpython3-dev:any (= 3.12.3-0ubuntu2), libpython3-all-dev\n\
+deinstall ok config-files\toldpkg\tvirtual-old\n\
+install ok unpacked\thalfpkg\tvirtual-half\n\
+install reinstreq installed\tbrokenpkg\tvirtual-broken\n";
+        let installed = parse_dpkg_installed(sample);
+
+        assert!(installed.contains("libfreetype-dev"));
+        assert!(installed.contains("libfreetype6-dev"));
+        assert!(installed.contains("libssl-dev"));
+        assert!(installed.contains("python3-dev"));
+        assert!(installed.contains("python3-dev:any"));
+        assert!(installed.contains("libpython3-all-dev"));
+
+        assert!(!installed.contains("oldpkg"));
+        assert!(!installed.contains("virtual-old"));
+        assert!(!installed.contains("halfpkg"));
+        assert!(!installed.contains("virtual-half"));
+        assert!(!installed.contains("brokenpkg"));
+        assert!(!installed.contains("virtual-broken"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dpkg_query_recognizes_virtual_provides_end_to_end() {
+        let script = "#!/bin/sh\n\
+printf 'install ok installed\\tlibfreetype-dev\\tlibfreetype6-dev (= 2.13.2+dfsg-1build3)\\n'\n\
+printf 'deinstall ok config-files\\tremoved-pkg\\tvirtual-removed\\n'\n";
+        if !with_fake_pm(
+            "dpkg_query_recognizes_virtual_provides_end_to_end",
+            "dpkg-query",
+            script,
+        ) {
+            return;
+        }
+        assert!(has_installed_package("libfreetype-dev"));
+        assert!(has_installed_package("libfreetype6-dev"));
+        assert!(!has_installed_package("removed-pkg"));
+        assert!(!has_installed_package("virtual-removed"));
+        assert!(!has_installed_package("--bad-flag"));
+
+        let reqs = [
+            SysReq {
+                package: "libfreetype6-dev".into(),
+            },
+            SysReq {
+                package: "libpng-dev".into(),
+            },
+            SysReq {
+                package: "removed-pkg".into(),
+            },
+        ];
+        let missing: Vec<&str> = filter_missing(&reqs)
+            .into_iter()
+            .map(|r| r.package.as_str())
+            .collect();
+        assert_eq!(missing, vec!["libpng-dev", "removed-pkg"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dpkg_query_failure_is_neither_missing_nor_installed() {
+        if !with_fake_pm(
+            "dpkg_query_failure_is_neither_missing_nor_installed",
+            "dpkg-query",
+            "#!/bin/sh\nexit 1\n",
+        ) {
+            return;
+        }
+        assert!(!has_installed_package("libfreetype6-dev"));
+        let reqs = [SysReq {
+            package: "libfreetype6-dev".into(),
+        }];
+        assert!(filter_missing(&reqs).is_empty());
     }
 
     #[test]

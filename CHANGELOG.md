@@ -81,6 +81,12 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **Debian/Ubuntu sysreqs check recognises virtual `Provides:` packages**
+  (#323). On Debian and Ubuntu (such as Ubuntu 24.04 where `libfreetype6-dev`
+  is only a `Provides:` of `libfreetype-dev`), `uvr sync` and `uvr sysdeps`
+  now query `dpkg-query` for installed packages and their `Provides:` fields
+  (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
+  entries, eliminating false missing-package warnings.
 
 ## v0.4.8 (2026-10-22)
 
