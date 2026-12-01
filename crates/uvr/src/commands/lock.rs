@@ -163,6 +163,10 @@ async fn resolve_lockfile(
     strategy: Option<ResolutionStrategy>,
     exclude_newer: Option<&str>,
 ) -> Result<Lockfile> {
+    let loaded_global = uvr_core::config::GlobalConfig::load()?;
+    let global = &loaded_global.config;
+    let effective_sources = global.merge_sources(&project.manifest.sources);
+
     let strategy = strategy.unwrap_or_else(|| project.manifest.resolution_strategy());
     // A date from `--exclude-newer` lives only in the lock. It stays there
     // until uvr.toml names a date or `--upgrade` asks for today's CRAN, so a
@@ -176,10 +180,16 @@ async fn resolve_lockfile(
         .map(snapshot_date)
         .transpose()?;
     if let Some(date) = &as_of {
-        if let Some(live) = live_sources_note(&project.manifest) {
+        if let Some(live) = live_sources_note(&project.manifest, &effective_sources) {
             tracing::warn!(
                 "exclude-newer {date} applies to CRAN only; {live} have no dated \
                  snapshot and resolve from their current state"
+            );
+        }
+        if global.default_index.is_some() {
+            tracing::warn!(
+                "exclude-newer {date} queries Posit Package Manager's public snapshot \
+                 rather than the configured default index"
             );
         }
     }
@@ -265,11 +275,32 @@ async fn resolve_lockfile(
         None
     };
 
-    // Fetch all indices in parallel: CRAN + Bioc + custom repos + git deps.
+    // Fetch all indices in parallel: CRAN (or configured default index) + Bioc + custom repos + git deps.
     let cran_fut = async {
         match &as_of {
             Some(date) => CranRegistry::fetch_snapshot(client, date, upgrade).await,
-            None => CranRegistry::fetch(client, upgrade).await,
+            None => match global.default_index.as_deref() {
+                Some(url) => {
+                    if uvr_core::auth::has_userinfo(url) {
+                        let key =
+                            uvr_core::auth::env_key(uvr_core::config::DEFAULT_INDEX_SOURCE_NAME);
+                        tracing::warn!(
+                            "Configured default-index has credentials in its URL, so they are \
+                             also written into uvr.lock. Set UVR_REPO_TOKEN_{key}, or \
+                             UVR_REPO_USER_{key} and UVR_REPO_PASSWORD_{key}, instead."
+                        );
+                    }
+                    CranRegistry::fetch_custom(
+                        client,
+                        uvr_core::config::DEFAULT_INDEX_SOURCE_NAME,
+                        url,
+                        upgrade,
+                        None,
+                    )
+                    .await
+                }
+                None => CranRegistry::fetch(client, upgrade).await,
+            },
         }
     };
     let bioc_fut = async {
@@ -282,17 +313,15 @@ async fn resolve_lockfile(
         }
     };
     let custom_fut = async {
-        // Lock time only sees `uvr.toml`-declared sources. UVR_REPOS is a
-        // sync-time concern (alternate binary mirrors), not a lock-time one
-        // — keeping it out of lock means the lockfile stays reproducible
-        // across environments with different env vars (matches #31's
-        // reasoning).
+        // Lock time sees project `[[sources]]` followed by user and system
+        // `[[sources]]` (#322). UVR_REPOS remains sync-time only (alternate
+        // binary mirrors), keeping lockfiles reproducible across CI runners.
         let mut regs = Vec::new();
-        for source in &project.manifest.sources {
+        for source in &effective_sources {
             if uvr_core::auth::has_userinfo(&source.url) {
                 let key = uvr_core::auth::env_key(&source.name);
                 tracing::warn!(
-                    "Repository '{}' has credentials in its uvr.toml URL, so they are also \
+                    "Repository '{}' has credentials in its URL, so they are also \
                      written into uvr.lock. Set UVR_REPO_TOKEN_{key}, or UVR_REPO_USER_{key} \
                      and UVR_REPO_PASSWORD_{key}, instead.",
                     source.name
@@ -394,9 +423,12 @@ async fn resolve_lockfile(
     Ok(lockfile)
 }
 
-/// Name the manifest's sources that `exclude-newer` cannot cap, because they
-/// have no dated snapshot (#194). `None` when every source is CRAN.
-fn live_sources_note(manifest: &uvr_core::manifest::Manifest) -> Option<String> {
+/// Name the sources that `exclude-newer` cannot cap, because they have no
+/// dated snapshot (#194). `None` when every source is CRAN.
+fn live_sources_note(
+    manifest: &uvr_core::manifest::Manifest,
+    sources: &[uvr_core::manifest::PackageSource],
+) -> Option<String> {
     let deps = || {
         manifest
             .dependencies
@@ -407,7 +439,7 @@ fn live_sources_note(manifest: &uvr_core::manifest::Manifest) -> Option<String> 
     if deps().any(|s| s.is_bioc()) {
         live.push("Bioconductor packages".to_string());
     }
-    for source in &manifest.sources {
+    for source in sources {
         live.push(format!("packages from repository '{}'", source.name));
     }
     if deps().any(|s| matches!(s, DependencySpec::Detailed(d) if d.git.is_some())) {
@@ -1938,7 +1970,7 @@ mod tests {
         // #194: CRAN-only projects get no warning.
         let mut manifest = uvr_core::manifest::Manifest::new("t", None);
         manifest.add_dep("glue".into(), DependencySpec::Version("*".into()), false);
-        assert_eq!(live_sources_note(&manifest), None);
+        assert_eq!(live_sources_note(&manifest, &manifest.sources), None);
 
         manifest.add_dep(
             "DESeq2".into(),
@@ -1954,7 +1986,7 @@ mod tests {
             url: "https://repo.example".into(),
         });
         assert_eq!(
-            live_sources_note(&manifest).as_deref(),
+            live_sources_note(&manifest, &manifest.sources).as_deref(),
             Some("Bioconductor packages, packages from repository 'internal', git dependencies")
         );
     }

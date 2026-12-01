@@ -10,9 +10,19 @@ fn uvr_cmd() -> Command {
     // exported — would change these tests' results. Strip the vars that drive
     // IDE detection and headless mode. Tests that need them set them
     // explicitly afterwards; a later `.env()` overrides this.
-    for var in ["POSITRON", "RSTUDIO", "UVR_UNATTENDED", "UVR_NO_COMPANION"] {
+    for var in [
+        "POSITRON",
+        "RSTUDIO",
+        "UVR_UNATTENDED",
+        "UVR_NO_COMPANION",
+        "UVR_DEFAULT_INDEX",
+        "UVR_CONFIG_FILE",
+    ] {
         cmd.env_remove(var);
     }
+    // Keep any host ~/.config/uvr/uvr.toml or /etc/uvr/uvr.toml out of tests.
+    // Global-config tests override this with `.env_remove("UVR_NO_CONFIG")`.
+    cmd.env("UVR_NO_CONFIG", "1");
     cmd
 }
 
@@ -3882,4 +3892,168 @@ fn test_sysdeps_outside_a_project_fails() {
         .current_dir(dir.path())
         .assert()
         .failure();
+}
+
+// ─── Global configuration and default index (#322) ────────────────
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_packages_repo(packages_dcf: &str) -> (TempDir, String, StubGuard) {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let store = TempDir::new().unwrap();
+    let contrib = store.path().join("src").join("contrib");
+    fs::create_dir_all(&contrib).unwrap();
+    fs::write(contrib.join("PACKAGES"), packages_dcf).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(packages_dcf.as_bytes()).unwrap();
+    fs::write(contrib.join("PACKAGES.gz"), gz.finish().unwrap()).unwrap();
+    let (url, guard) = spawn_stub(store.path().to_path_buf(), None);
+    (store, url, guard)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_default_index_env_replaces_cran_at_lock_time() {
+    let (_repo_dir, repo_url, _guard) =
+        spawn_packages_repo("Package: corpcran\nVersion: 1.2.3\nNeedsCompilation: no\n");
+    let cache = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"idxtest\"\n\n[dependencies]\ncorpcran = \"*\"\n",
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .arg("lock")
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .env("UVR_DEFAULT_INDEX", &repo_url)
+        .assert()
+        .success();
+
+    let lock = fs::read_to_string(dir.path().join("uvr.lock")).unwrap();
+    assert!(lock.contains("name = \"corpcran\""), "{lock}");
+    assert!(lock.contains("source = \"default\""), "{lock}");
+    assert!(
+        lock.contains(&format!("{repo_url}/src/contrib/corpcran_1.2.3.tar.gz")),
+        "{lock}"
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn test_user_config_sources_and_default_index_apply_at_lock_time() {
+    let (_default_dir, default_url, _default_guard) =
+        spawn_packages_repo("Package: curatedcran\nVersion: 2.0.0\nNeedsCompilation: no\n");
+    let (_internal_dir, internal_url, _internal_guard) =
+        spawn_packages_repo("Package: internalpkg\nVersion: 0.4.0\nNeedsCompilation: no\n");
+
+    let xdg = TempDir::new().unwrap();
+    let cfg_dir = xdg.path().join("uvr");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("uvr.toml"),
+        format!(
+            "default-index = \"{default_url}\"\n\n\
+             [[sources]]\n\
+             name = \"internal\"\n\
+             url = \"{internal_url}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let cache = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    // Note: NO [[sources]] in the project's uvr.toml.
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"cfgtest\"\n\n[dependencies]\ncuratedcran = \"*\"\ninternalpkg = \"*\"\n",
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .arg("lock")
+        .current_dir(dir.path())
+        .env_remove("UVR_NO_CONFIG")
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .assert()
+        .success();
+
+    let lock = fs::read_to_string(dir.path().join("uvr.lock")).unwrap();
+    assert!(lock.contains("name = \"internalpkg\""), "{lock}");
+    assert!(lock.contains("source = \"internal\""), "{lock}");
+    assert!(
+        lock.contains(&format!(
+            "{internal_url}/src/contrib/internalpkg_0.4.0.tar.gz"
+        )),
+        "{lock}"
+    );
+    assert!(lock.contains("name = \"curatedcran\""), "{lock}");
+    assert!(lock.contains("source = \"default\""), "{lock}");
+    assert!(
+        lock.contains(&format!(
+            "{default_url}/src/contrib/curatedcran_2.0.0.tar.gz"
+        )),
+        "{lock}"
+    );
+
+    // Collaborator without global config: manifest_fingerprint must still match
+    // on a subsequent `uvr lock` (no network needed because the lock is valid).
+    uvr_cmd()
+        .arg("lock")
+        .current_dir(dir.path())
+        .env("UVR_NO_CONFIG", "1")
+        .env("UVR_CACHE_DIR", cache.path())
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_explicit_missing_uvr_config_file_errors() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"badcfg\"\n",
+    )
+    .unwrap();
+    let missing = dir.path().join("no-such-config.toml");
+
+    uvr_cmd()
+        .arg("lock")
+        .current_dir(dir.path())
+        .env_remove("UVR_NO_CONFIG")
+        .env("UVR_CONFIG_FILE", &missing)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no-such-config.toml"));
+}
+
+#[test]
+fn test_doctor_reports_global_config_and_default_index() {
+    let dir = TempDir::new().unwrap();
+    let cfg = dir.path().join("global.toml");
+    fs::write(
+        &cfg,
+        "default-index = \"https://ppm.corp.example/cran/latest\"\n\n\
+         [[sources]]\n\
+         name = \"internal\"\n\
+         url = \"https://ppm.corp.example/internal/latest\"\n",
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .arg("doctor")
+        .current_dir(dir.path())
+        .env_remove("UVR_NO_CONFIG")
+        .env("UVR_CONFIG_FILE", &cfg)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Global config"))
+        .stdout(predicate::str::contains(
+            "https://ppm.corp.example/cran/latest",
+        ))
+        .stdout(predicate::str::contains("1 repository(ies)"));
 }

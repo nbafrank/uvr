@@ -35,7 +35,7 @@ pub fn run() -> Result<()> {
     check_cache();
 
     ui::section("Environment");
-    check_env_vars();
+    check_env_vars(&mut issues);
 
     println!();
     if issues.is_empty() {
@@ -428,7 +428,7 @@ fn simple_check(name: &str, ok: bool, note: Option<&str>) {
     ui::check(ok, name, status, LABEL_W);
 }
 
-fn check_env_vars() {
+fn check_env_vars(issues: &mut Vec<String>) {
     let print_env_path = |name: &str| {
         let val = std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         match val {
@@ -447,4 +447,62 @@ fn check_env_vars() {
     print_env_path("UVR_INSTALL_DIR");
     print_env_path("UVR_R_INSTALL_DIR");
     print_env_path("UVR_CACHE_DIR");
+    if let Some(url) = uvr_core::env_vars::default_index() {
+        ui::check(
+            true,
+            "UVR_DEFAULT_INDEX",
+            palette::dim(uvr_core::auth::redact_url(&url)),
+            LABEL_W,
+        );
+    }
+    if uvr_core::env_vars::no_config() {
+        ui::check(true, "UVR_NO_CONFIG", palette::dim("enabled"), LABEL_W);
+    } else if let Some(path) = uvr_core::env_vars::config_file() {
+        ui::check(
+            path.exists(),
+            "UVR_CONFIG_FILE",
+            palette::dim(path.display().to_string()),
+            LABEL_W,
+        );
+    }
+    match uvr_core::config::GlobalConfig::load() {
+        Ok(loaded) => {
+            if !loaded.loaded_files.is_empty() {
+                let joined = loaded
+                    .loaded_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui::check(true, "Global config", palette::dim(joined), LABEL_W);
+            }
+            if let Some(ref url) = loaded.config.default_index {
+                if uvr_core::env_vars::default_index().is_none() {
+                    ui::check(
+                        true,
+                        "Default index",
+                        palette::dim(uvr_core::auth::redact_url(url)),
+                        LABEL_W,
+                    );
+                }
+            }
+            if !loaded.config.sources.is_empty() {
+                ui::check(
+                    true,
+                    "Global sources",
+                    format!("{} repository(ies)", loaded.config.sources.len()),
+                    LABEL_W,
+                );
+            }
+        }
+        Err(e) => {
+            ui::check(
+                false,
+                "Global config",
+                palette::fail(format!("error: {e}")),
+                LABEL_W,
+            );
+            issues.push(format!("Global config is invalid: {e}"));
+        }
+    }
 }

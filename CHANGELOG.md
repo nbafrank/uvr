@@ -81,6 +81,18 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **User and system global configuration (`uvr.toml`) and `UVR_DEFAULT_INDEX`**
+  (#322). Administrators and users can now configure `default-index` and
+  `[[sources]]` in `~/.config/uvr/uvr.toml` (`%APPDATA%\uvr\uvr.toml` on
+  Windows, honouring `XDG_CONFIG_HOME`) and `/etc/uvr/uvr.toml`
+  (`%ProgramData%\uvr\uvr.toml` on Windows), or set `UVR_DEFAULT_INDEX` to
+  replace `https://cran.r-project.org` at lock and sync time. When a default
+  index is configured, public P3M is also suppressed so air-gapped and curated
+  Posit Package Manager environments never contact `cran.r-project.org` or
+  `packagemanager.posit.co`. Lockfiles still record each package's concrete
+  source URL and exclude global config from the manifest fingerprint so
+  collaborators without the global config can run `uvr sync --frozen`. Also
+  adds `UVR_CONFIG_FILE`, `UVR_NO_CONFIG=1`, and `uvr doctor` reporting.
 
 ## v0.4.8 (2026-10-22)
 

@@ -204,6 +204,53 @@ pub fn r_install_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".uvr").join("r-versions"))
 }
 
+/// User configuration directory (`$XDG_CONFIG_HOME/uvr` when absolute, else
+/// `~/.config/uvr` on Unix/macOS; `%APPDATA%\uvr` on Windows). Matches #329.
+pub fn user_config_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        read_env_var("APPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+    } else {
+        read_env_var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+    };
+    base.map(|b| b.join("uvr"))
+}
+
+/// System configuration directory (`/etc/uvr` on Unix/macOS;
+/// `%ProgramData%\uvr` on Windows) (#322).
+pub fn system_config_dir() -> PathBuf {
+    if cfg!(windows) {
+        let base = read_env_var("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("uvr")
+    } else {
+        PathBuf::from("/etc/uvr")
+    }
+}
+
+/// UVR_CONFIG_FILE — explicit path to a global `uvr.toml` configuration file,
+/// replacing the default user config location (#322).
+pub fn config_file() -> Option<PathBuf> {
+    read_env_var("UVR_CONFIG_FILE").map(PathBuf::from)
+}
+
+/// UVR_NO_CONFIG — truthy switch to skip loading user and system `uvr.toml`
+/// configuration files (#322).
+pub fn no_config() -> bool {
+    truthy("UVR_NO_CONFIG")
+}
+
+/// UVR_DEFAULT_INDEX — CRAN-like repository URL that replaces the built-in
+/// CRAN index (`https://cran.r-project.org`) at lock and sync time (#322).
+pub fn default_index() -> Option<String> {
+    read_env_var("UVR_DEFAULT_INDEX")
+}
+
 /// UVR_R_DOWNLOADS
 ///
 /// Whether `uvr run` may download R when no installed R satisfies a script
@@ -346,12 +393,15 @@ mod tests {
         let vars_to_test = [
             "UVR_ACTIVATE_PROMPT",
             "UVR_CACHE_DIR",
+            "UVR_CONFIG_FILE",
+            "UVR_DEFAULT_INDEX",
             "UVR_EXTRA_LIBS",
             "UVR_INSTALL_DIR",
             "UVR_INSTALL_TIMEOUT",
             "UVR_SYSREQS_OVERRIDES",
             "UVR_LIBRARY",
             "UVR_NO_COMPANION",
+            "UVR_NO_CONFIG",
             "UVR_PACKAGES_DIR",
             "UVR_PROGRESS",
             "UVR_R_INSTALL_DIR",
@@ -367,12 +417,15 @@ mod tests {
         assert!(default_cache.unwrap().ends_with("cache"));
 
         assert_eq!(activate_prompt(), None);
+        assert_eq!(config_file(), None);
+        assert_eq!(default_index(), None);
         assert_eq!(extra_libs(), None);
         assert_eq!(install_dir(), None);
         assert_eq!(install_timeout(), None);
         assert_eq!(sysreqs_overrides(), None);
         assert_eq!(library(), None);
         assert!(!no_companion());
+        assert!(!no_config());
         assert!(!unattended());
         assert_eq!(packages_dir(), None);
         assert_eq!(progress(), None);
@@ -566,5 +619,43 @@ mod tests {
         assert_eq!(activate_prompt(), None);
         env::remove_var("UVR_ACTIVATE_PROMPT");
         assert_eq!(activate_prompt(), None);
+    }
+
+    #[test]
+    fn test_global_config_env_vars() {
+        let _env = env_lock();
+        let _guard = EnvGuard::new(&[
+            "UVR_CONFIG_FILE",
+            "UVR_NO_CONFIG",
+            "UVR_DEFAULT_INDEX",
+            "XDG_CONFIG_HOME",
+        ]);
+
+        assert_eq!(config_file(), None);
+        assert!(!no_config());
+        assert_eq!(default_index(), None);
+
+        env::set_var("UVR_CONFIG_FILE", "/custom/uvr.toml");
+        assert_eq!(config_file(), Some(PathBuf::from("/custom/uvr.toml")));
+
+        env::set_var("UVR_NO_CONFIG", "1");
+        assert!(no_config());
+        env::set_var("UVR_NO_CONFIG", "0");
+        assert!(!no_config());
+
+        env::set_var("UVR_DEFAULT_INDEX", "https://ppm.corp.example/cran/latest");
+        assert_eq!(
+            default_index().as_deref(),
+            Some("https://ppm.corp.example/cran/latest")
+        );
+
+        #[cfg(not(windows))]
+        {
+            env::set_var("XDG_CONFIG_HOME", "/tmp/xdg-test");
+            assert_eq!(user_config_dir(), Some(PathBuf::from("/tmp/xdg-test/uvr")));
+            // Relative XDG_CONFIG_HOME is ignored per XDG spec.
+            env::set_var("XDG_CONFIG_HOME", "relative/path");
+            assert_ne!(user_config_dir(), Some(PathBuf::from("relative/path/uvr")));
+        }
     }
 }
