@@ -520,7 +520,10 @@ library. uvr adds those lines to the block the first time `uvr init` or
 project nobody opted in for keeps its `.Rprofile` unchanged, and a teammate
 without the switch keeps the lines (they do nothing in a session without it).
 For an IDE session that does not start from your shell, put
-`UVR_USER_PROFILE=1` in `~/.Renviron` too.
+`UVR_USER_PROFILE=1` in `~/.Renviron` too. (`uvr` itself does not read
+`~/.Renviron`, so headered scripts, `R CMD INSTALL`, and the opt-in
+`uvr sync` still need `UVR_USER_PROFILE=1` in the shell, and `uvr run` /
+`uvr activate` hide `~/.Renviron` unless `UVR_USER_ENVIRON=1` is also set.)
 
 With the switch on, a `~/.Rprofile` that changes `.libPaths()` also changes
 the library a headered script sees. That is the trade the switch makes.
