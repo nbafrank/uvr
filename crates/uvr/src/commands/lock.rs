@@ -2095,4 +2095,53 @@ mod tests {
         assert!(err.to_string().contains("No uvr.lock"), "{err}");
         assert!(!project.lock_path().exists());
     }
+
+    #[tokio::test]
+    async fn targeted_upgrade_keeps_four_part_versions_of_untouched_packages() {
+        // Regression test for #342: `uvr lock -P <other>` must not double-normalize
+        // already-locked 4-part versions (`1.18.6-4.1` → `1.18.6-4.4.1`).
+        let index_v1 = "Package: target\nVersion: 1.0.0\n\n\
+            Package: data.table\nVersion: 1.18.6.1\n\n\
+            Package: traits.build\nVersion: 2.2.0.9000\n\n\
+            Package: urltools\nVersion: 1.7.3.1\n";
+        let index_v2 = "Package: target\nVersion: 2.0.0\n\n\
+            Package: data.table\nVersion: 1.18.6.1\n\n\
+            Package: traits.build\nVersion: 2.2.0.9000\n\n\
+            Package: urltools\nVersion: 1.7.3.1\n";
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut manifest = uvr_core::manifest::Manifest::new("t", None);
+        for name in ["target", "data.table", "traits.build", "urltools"] {
+            manifest.add_dep(name.into(), DependencySpec::Version("*".into()), false);
+        }
+        manifest.write(&dir.path().join("uvr.toml")).unwrap();
+        let project = Project::find(dir.path()).unwrap();
+        let mut initial = resolve_fixture(&project, index_v1, HashMap::new()).unwrap();
+        // Simulate a Git-sourced 4-part package whose lock entry has no raw_version.
+        initial
+            .packages
+            .iter_mut()
+            .find(|p| p.name == "traits.build")
+            .unwrap()
+            .raw_version = None;
+        project.save_lockfile(&initial).unwrap();
+
+        assert!(upgrade(&project, "target", index_v2).await.unwrap());
+        let lock = project.load_lockfile().unwrap().unwrap();
+        assert_eq!(lock.get_package("target").unwrap().version, "2.0.0");
+        assert_eq!(
+            lock.get_package("data.table").unwrap().version,
+            "1.18.6-4.1"
+        );
+        assert_eq!(
+            lock.get_package("traits.build").unwrap().version,
+            "2.2.0-4.9000"
+        );
+        assert_eq!(lock.get_package("urltools").unwrap().version, "1.7.3-4.1");
+
+        // A second targeted run must be a no-op, not insert another `4.`.
+        assert!(!upgrade(&project, "target", index_v2).await.unwrap());
+        let after = project.load_lockfile().unwrap().unwrap();
+        assert_eq!(after, lock);
+    }
 }

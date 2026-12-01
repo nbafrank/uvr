@@ -474,7 +474,7 @@ impl<'a> Resolver<'a> {
 /// registry constraints.
 pub fn locked_to_package_info(p: &LockedPackage) -> Result<PackageInfo> {
     crate::registry::github::validate_nested_lock_entry(p)?;
-    let version = Version::parse(&normalize_version(&p.version)).map_err(|e| {
+    let version = parse_locked_version(&p.version).map_err(|e| {
         UvrError::Other(format!(
             "Locked version {} of {} is not parseable: {e}",
             p.version, p.name
@@ -716,6 +716,32 @@ pub fn normalize_version(v: &str) -> String {
     } else {
         base
     }
+}
+
+/// Parse a version string from `uvr.lock` (or an exact-version lookup).
+///
+/// Lockfiles store already-normalized semver strings such as `"1.18.6-4.1"`
+/// (from R `"1.18.6.1"`) or `"1.2.3-4.4.5"` (from `"1.2.3.4.5"`). Calling
+/// [`normalize_version`] a second time on such a string turns `-4.` into extra
+/// numeric components and inserts another `4.` (`"1.18.6-4.4.1"`, #342). Parse
+/// valid semver directly unless the pre-release is a single all-digit R
+/// 4th-part suffix (e.g. `"14.2.2-1"`), and fall back to [`normalize_version`]
+/// for legacy or hand-edited raw R versions (e.g. `"1.1-3"`, `"1.18.6.1"`).
+pub fn parse_locked_version(v: &str) -> Result<Version> {
+    if let Ok(parsed) = Version::parse(v) {
+        if parsed.pre.is_empty() || !looks_like_r_dash_fourth(parsed.pre.as_str()) {
+            return Ok(parsed);
+        }
+    }
+    Version::parse(&normalize_version(v)).map_err(UvrError::Semver)
+}
+
+/// True for a single all-ASCII-digit pre-release such as `"1"` in R's
+/// `"14.2.2-1"` (which [`normalize_version`] encodes as `"14.2.2-4.1"`), false
+/// for already-normalized dotted pre-releases such as `"4.1"`, `"4.9000"`, or
+/// `"4.4.5"`.
+fn looks_like_r_dash_fourth(pre: &str) -> bool {
+    !pre.is_empty() && pre.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Sort `packages` into topological install order using their `requires` fields.
@@ -2107,5 +2133,52 @@ mod tests {
             versions(&lock),
             pairs(&[("app", "2.0.0"), ("helper", "0.1.0")])
         );
+    }
+
+    #[test]
+    fn parse_locked_version_is_idempotent_for_four_and_five_part_versions() {
+        for (raw, expected) in [
+            ("3.4.4", "3.4.4"),
+            ("1.1-3", "1.1.3"),
+            ("2.0", "2.0.0"),
+            ("2026.03.11", "2026.3.11"),
+            ("1.18.6.1", "1.18.6-4.1"),
+            ("2.2.0.9000", "2.2.0-4.9000"),
+            ("1.7.3.1", "1.7.3-4.1"),
+            ("14.2.2-1", "14.2.2-4.1"),
+            ("1.2.3.4.5", "1.2.3-4.4.5"),
+        ] {
+            let from_raw = parse_locked_version(raw).expect(raw);
+            assert_eq!(from_raw.to_string(), expected, "from raw {raw}");
+            // Feeding the already-normalized lockfile string back must not add another `4.` (#342).
+            let from_locked = parse_locked_version(expected).expect(expected);
+            assert_eq!(from_locked.to_string(), expected, "from locked {expected}");
+        }
+    }
+
+    #[test]
+    fn locked_to_package_info_preserves_four_part_versions() {
+        for (name, ver, raw) in [
+            ("data.table", "1.18.6-4.1", Some("1.18.6.1")),
+            ("traits.build", "2.2.0-4.9000", None),
+            ("fivepart", "1.2.3-4.4.5", Some("1.2.3.4.5")),
+        ] {
+            let locked = LockedPackage {
+                name: name.into(),
+                version: ver.into(),
+                raw_version: raw.map(str::to_string),
+                source: PackageSource::Cran,
+                checksum: None,
+                url: Some(format!(
+                    "https://cran.r-project.org/src/contrib/{name}.tar.gz"
+                )),
+                requires: vec![],
+                system_requirements: None,
+                subdirectory: None,
+                dev: false,
+            };
+            let info = locked_to_package_info(&locked).unwrap();
+            assert_eq!(info.version.to_string(), ver, "{name} version drifted");
+        }
     }
 }

@@ -2042,7 +2042,8 @@ pub(super) fn validate_frozen_lock(project: &Project, lockfile: &Lockfile) -> Re
 /// or manually edited lockfile.
 fn validate_locked_manifest(project: &Project, lockfile: &Lockfile) -> Result<()> {
     use uvr_core::resolver::{
-        is_base_package, normalize_version, parse_version_req, version_matches_req,
+        is_base_package, normalize_version, parse_locked_version, parse_version_req,
+        version_matches_req,
     };
 
     let manifest = &project.manifest;
@@ -2099,7 +2100,9 @@ fn validate_locked_manifest(project: &Project, lockfile: &Lockfile) -> Result<()
         // An override replaces every requirement on the package, the
         // manifest's own included (#195), so the lock must hold its version.
         if let Some(forced) = manifest.override_dependencies.get(name) {
-            if normalize_version(&pkg.version) != normalize_version(forced) {
+            let locked = parse_locked_version(&pkg.version)?;
+            let expected = semver::Version::parse(&normalize_version(forced))?;
+            if locked != expected {
                 anyhow::bail!(
                     "Locked {} {} is not the override version {forced}; run `uvr lock`",
                     name,
@@ -2107,7 +2110,7 @@ fn validate_locked_manifest(project: &Project, lockfile: &Lockfile) -> Result<()
                 );
             }
         } else if let Some(req) = spec.version_req().filter(|s| !s.is_empty() && *s != "*") {
-            let version = semver::Version::parse(&normalize_version(&pkg.version))?;
+            let version = parse_locked_version(&pkg.version)?;
             if !version_matches_req(&version, &parse_version_req(req)?) {
                 anyhow::bail!("Locked {} {} does not satisfy {req}", name, pkg.version);
             }
@@ -3198,6 +3201,71 @@ mod tests {
             .contains("legacy lockfile"));
         lock.manifest_fingerprint = Some(manifest.lock_fingerprint().unwrap());
         validate_frozen_lock(&project, &lock).unwrap();
+    }
+
+    #[test]
+    fn frozen_lock_validates_four_part_constraints_and_overrides() {
+        let make_lock = |manifest: &uvr_core::manifest::Manifest| Lockfile {
+            manifest_fingerprint: Some(manifest.lock_fingerprint().unwrap()),
+            r: RVersionPin {
+                version: "*".into(),
+                bioc_version: None,
+                resolved_as_of: None,
+            },
+            packages: vec![LockedPackage {
+                name: "data.table".into(),
+                version: "1.18.6-4.1".into(),
+                raw_version: Some("1.18.6.1".into()),
+                source: PackageSource::Cran,
+                checksum: None,
+                url: Some(
+                    "https://cran.r-project.org/src/contrib/data.table_1.18.6.1.tar.gz".into(),
+                ),
+                requires: vec![],
+                system_requirements: None,
+                subdirectory: None,
+                dev: false,
+            }],
+        };
+
+        // Exact 4-part constraint must match locked `1.18.6-4.1` (regression for #342).
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("uvr.toml"),
+            "[project]\nname = \"test\"\n\n[dependencies]\n\"data.table\" = \"==1.18.6.1\"\n",
+        )
+        .unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        validate_frozen_lock(&project, &make_lock(&project.manifest)).unwrap();
+
+        // A different 4-part exact pin (`==1.18.6.2`) must fail.
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("uvr.toml"),
+            "[project]\nname = \"test\"\n\n[dependencies]\n\"data.table\" = \"==1.18.6.2\"\n",
+        )
+        .unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        assert!(validate_frozen_lock(&project, &make_lock(&project.manifest)).is_err());
+
+        // Override for a 4-part version must match locked `1.18.6-4.1` and reject `1.18.6.2`.
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("uvr.toml"),
+            "[project]\nname = \"test\"\n\n[dependencies]\n\"data.table\" = \"*\"\n\n[override-dependencies]\n\"data.table\" = \"1.18.6.1\"\n",
+        )
+        .unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        validate_frozen_lock(&project, &make_lock(&project.manifest)).unwrap();
+
+        let temp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join("uvr.toml"),
+            "[project]\nname = \"test\"\n\n[dependencies]\n\"data.table\" = \"*\"\n\n[override-dependencies]\n\"data.table\" = \"1.18.6.2\"\n",
+        )
+        .unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        assert!(validate_frozen_lock(&project, &make_lock(&project.manifest)).is_err());
     }
 
     #[test]

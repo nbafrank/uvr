@@ -81,6 +81,16 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **Stop double-normalizing four-part versions already in `uvr.lock`** (#342).
+  `locked_to_package_info`, frozen manifest validation (`--frozen` constraints
+  and `[override-dependencies]`), and custom binary repository lookups all ran
+  `normalize_version` on `LockedPackage::version` even though lockfiles already
+  hold normalized semver strings (`1.18.6-4.1`). Each targeted `uvr lock -P` or
+  `uvr update <pkg>` therefore inserted another `4.` (`1.18.6-4.4.1`) into
+  untouched four-part packages, `--frozen` rejected four-part overrides/exact
+  pins, and custom binary repositories missed four-part packages. All four
+  paths now use `parse_locked_version`, which keeps already-normalized semver
+  as-is and falls back to `normalize_version` only for unnormalized R versions.
 
 ## v0.4.8 (2026-10-22)
 
