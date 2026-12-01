@@ -160,7 +160,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "rhel",
-        "version_id": "9.8"
+        "version_id": "9.9"
       },
       "p3m": {
         "slug": "rhel-9",
@@ -179,7 +179,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "rhel",
-        "version_id": "10.2"
+        "version_id": "10.3"
       },
       "p3m": {
         "slug": "rhel-10",
@@ -218,7 +218,7 @@
       "lane": "pr",
       "os_release": {
         "id": "rocky",
-        "version_id": "9.8"
+        "version_id": "9.9"
       },
       "p3m": {
         "slug": "rhel-9",
@@ -237,7 +237,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "rocky",
-        "version_id": "10.2"
+        "version_id": "10.3"
       },
       "p3m": {
         "slug": "rhel-10",
@@ -276,7 +276,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "almalinux",
-        "version_id": "9.8"
+        "version_id": "9.9"
       },
       "p3m": {
         "slug": "rhel-9",
@@ -295,7 +295,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "almalinux",
-        "version_id": "10.2"
+        "version_id": "10.3"
       },
       "p3m": {
         "slug": "rhel-10",
@@ -374,7 +374,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "ol",
-        "version_id": "9.8"
+        "version_id": "9.9"
       },
       "p3m": {
         "slug": "rhel-9",
@@ -536,7 +536,7 @@
       "note": "musl: no P3M repo exists, so the binary stage is skipped and the sysreqs local-rules path (#30) is the coverage. Passed as of #208 — before it, libxml2-dev was never installed and no warning was printed (#207).",
       "os_release": {
         "id": "alpine",
-        "version_id": "3.21.9"
+        "version_id": "3.21.10"
       },
       "p3m": {
         "slug": "alpine-3.21",
@@ -544,7 +544,7 @@
       },
       "sysreqs": {
         "distribution": "alpine",
-        "release": "3.21.9",
+        "release": "3.21.10",
         "api": false,
         "local": true
       }
@@ -555,7 +555,7 @@
       "lane": "nightly",
       "os_release": {
         "id": "alpine",
-        "version_id": "3.22.7"
+        "version_id": "3.22.8"
       },
       "p3m": {
         "slug": "alpine-3.22",
@@ -563,7 +563,7 @@
       },
       "sysreqs": {
         "distribution": "alpine",
-        "release": "3.22.7",
+        "release": "3.22.8",
         "api": false,
         "local": true
       },
