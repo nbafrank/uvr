@@ -156,6 +156,22 @@ const RPROFILE_END: &str = "# <<< uvr <<<";
 // project file and a wall of design-rationale comments is noise for
 // them (#90). Design notes live in init.rs's docstrings + this
 // file's git history, not in the user-facing snippet.
+//
+// Missing-CLI hint (#87): a collaborator who clones the project and opens
+// R without uvr gets the one-line install command, and nothing is
+// downloaded. Auto-installing from a startup file is deliberately not done
+// (#162). The check runs only in interactive sessions, so Rscript, knitr
+// and child R processes pay nothing and stay silent. It scans the PATH
+// entries with `file.exists()` instead of calling `Sys.which()`, which on
+// Unix spawns `sh` + `which` (about 5.6 ms against 0.09 ms for the scan,
+// measured with R 4.6 on Linux). The extra directories are the ones the
+// installers write to (`install.sh`: ~/.local/bin; `install.ps1`:
+// %USERPROFILE%\.local\bin) plus those the companion package's
+// `.find_uvr_path()` also searches, so a uvr that the companion package can
+// find does not trigger the hint even when a GUI-launched R has a shorter
+// PATH than the shell. On Windows the home is USERPROFILE, because R sets
+// HOME to Documents there. `system.file()` checks for the companion package
+// without loading it.
 const RPROFILE_SNIPPET: &str = r#"# >>> uvr >>>
 local({
   lib <- Sys.getenv("UVR_LIBRARY")
@@ -201,6 +217,23 @@ local({
     } else if (file.exists(lock)) {
       n_locked <- count_locked(lock)
       message("uvr: 0 of ", n_locked, " package(s) installed. Run uvr::sync() to install.")
+    }
+  }
+  if (interactive()) {
+    win <- .Platform$OS.type == "windows"
+    home <- Sys.getenv(if (win) "USERPROFILE" else "HOME")
+    local_app <- if (win) Sys.getenv("LOCALAPPDATA") else ""
+    dirs <- c(Filter(nzchar, strsplit(Sys.getenv("PATH"), .Platform$path.sep, fixed = TRUE)[[1]]),
+              if (nzchar(home)) file.path(home, c(".local", ".cargo"), "bin"),
+              if (nzchar(local_app)) file.path(local_app, "Programs", "uvr")
+              else if (!win) c("/usr/local/bin", "/opt/homebrew/bin"))
+    bins <- file.path(dirs, if (win) "uvr.exe" else "uvr")
+    if (!any(file.exists(bins) & !dir.exists(bins))) {
+      message("uvr: uvr command not found. ",
+              if (nzchar(system.file(package = "uvr"))) "Run uvr::install_uvr(), or install it"
+              else "Install it", if (win) " in PowerShell" else " in a terminal", " with:\n  ",
+              if (win) "irm https://raw.githubusercontent.com/nbafrank/uvr/main/install.ps1 | iex"
+              else "curl -fsSL https://raw.githubusercontent.com/nbafrank/uvr/main/install.sh | sh")
     }
   }
 })
@@ -555,6 +588,215 @@ mod rprofile_tests {
         // packages RStudio/Positron sessions never see.
         assert!(RPROFILE_SNIPPET.contains(r#"Sys.getenv("UVR_LIBRARY")"#));
         assert!(RPROFILE_SNIPPET.contains(r#"file.path(getwd(), ".uvr", "library")"#));
+    }
+
+    #[test]
+    fn rprofile_snippet_hints_at_a_missing_cli_without_downloading() {
+        // #87: the hint must name the install commands exactly as the README
+        // documents them, only inside interactive sessions.
+        let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+        let interactive = RPROFILE_SNIPPET.find("if (interactive())").unwrap();
+        for cmd in [
+            "curl -fsSL https://raw.githubusercontent.com/nbafrank/uvr/main/install.sh | sh",
+            "irm https://raw.githubusercontent.com/nbafrank/uvr/main/install.ps1 | iex",
+        ] {
+            assert!(readme.contains(cmd), "README no longer documents {cmd}");
+            assert!(RPROFILE_SNIPPET.find(cmd).unwrap() > interactive);
+        }
+        assert!(RPROFILE_SNIPPET.contains("uvr::install_uvr()"));
+        // #162: the hint reports state; it never fetches or runs anything.
+        // Scoped to the hint, so other opt-in steps in the block (#249's
+        // `sys.source()`) do not trip it.
+        let hint = &RPROFILE_SNIPPET[interactive..];
+        for forbidden in [
+            "download.file",
+            "install.packages",
+            "system(",
+            "system2(",
+            "url(",
+            "Sys.which(",
+            "source(",
+        ] {
+            assert!(
+                !hint.contains(forbidden),
+                "the hint must not call {forbidden}"
+            );
+        }
+    }
+
+    /// Start `r_bin` (interactive) or `rscript_bin` (batch) with `dir/.Rprofile`
+    /// as the user profile and `path` as PATH, and return what it wrote to stderr.
+    #[cfg(unix)]
+    fn r_startup_stderr(
+        dir: &Path,
+        r_bin: &Path,
+        rscript_bin: &Path,
+        interactive: bool,
+        path: &std::ffi::OsStr,
+    ) -> String {
+        let mut cmd = if interactive {
+            let mut c = std::process::Command::new(r_bin);
+            c.args([
+                "--interactive",
+                "--no-save",
+                "--no-restore",
+                "--no-readline",
+                "--quiet",
+            ]);
+            c
+        } else {
+            let mut c = std::process::Command::new(rscript_bin);
+            c.args(["-e", "invisible()"]);
+            c
+        };
+        let out = cmd
+            .current_dir(dir)
+            .env("R_PROFILE_USER", dir.join(".Rprofile"))
+            .env("HOME", dir)
+            .env("PATH", path)
+            .env("R_LIBS", "")
+            .env("R_LIBS_USER", "")
+            .env("R_LIBS_SITE", "")
+            .env("R_ENVIRON", "")
+            .env("R_ENVIRON_USER", "")
+            .env_remove("UVR_LIBRARY")
+            .env_remove("R_HOME")
+            .env_remove("R_PROFILE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("probed R binary must start");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "R failed: {stderr}");
+        stderr
+    }
+
+    #[cfg(unix)]
+    fn find_working_r_pair(
+        path: &std::ffi::OsStr,
+    ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let cwd = std::env::current_dir().ok();
+        let resolve = |bin_name: &str| {
+            std::env::split_paths(path)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| match (&cwd, d.is_absolute()) {
+                    (Some(base), false) => base.join(d),
+                    _ => d,
+                })
+                .map(|d| d.join(bin_name))
+                .find(|candidate| {
+                    candidate.is_file()
+                        && std::process::Command::new(candidate)
+                            .arg("--version")
+                            .output()
+                            .is_ok_and(|o| o.status.success())
+                })
+        };
+        Some((resolve("R")?, resolve("Rscript")?))
+    }
+
+    /// `path` with no `uvr` on it. A directory that holds `uvr` can also hold
+    /// tools R's start script needs (`/usr/bin`, a conda `bin`), so it is
+    /// replaced by a directory under `scratch` that links everything else.
+    #[cfg(unix)]
+    fn path_without_uvr(path: &std::ffi::OsStr, scratch: &Path) -> std::ffi::OsString {
+        let cwd = std::env::current_dir().ok();
+        let dirs = std::env::split_paths(path).enumerate().map(|(i, d)| {
+            let abs = match (&cwd, d.is_absolute()) {
+                (Some(base), false) if !d.as_os_str().is_empty() => base.join(&d),
+                _ => d,
+            };
+            if !abs.join("uvr").exists() {
+                return abs;
+            }
+            let links = scratch.join(format!("path-{i}"));
+            std::fs::create_dir(&links).unwrap();
+            for entry in std::fs::read_dir(&abs).unwrap().flatten() {
+                if entry.file_name() != "uvr" {
+                    std::os::unix::fs::symlink(entry.path(), links.join(entry.file_name()))
+                        .unwrap();
+                }
+            }
+            links
+        });
+        std::env::join_paths(dirs.collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rprofile_snippet_prints_the_install_hint_only_when_uvr_is_missing() {
+        // #87, end to end in a real R: HOME points at the temp project, so
+        // ~/.local/bin and ~/.cargo/bin hold no uvr, and PATH has none.
+        if ["/usr/local/bin/uvr", "/opt/homebrew/bin/uvr"]
+            .iter()
+            .any(|p| Path::new(p).exists())
+        {
+            eprintln!("skipping: a system-wide uvr is installed");
+            return;
+        }
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let Some((r_bin, rscript_bin)) = find_working_r_pair(&original) else {
+            eprintln!("skipping: no working R and Rscript on PATH");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(".Rprofile"), RPROFILE_SNIPPET).unwrap();
+        let without_uvr = path_without_uvr(&original, dir);
+
+        // Fresh clone without the companion package: direct terminal install hint.
+        let fresh_clone = r_startup_stderr(dir, &r_bin, &rscript_bin, true, &without_uvr);
+        assert!(
+            fresh_clone.contains(
+                "uvr: uvr command not found. Install it in a terminal with:\n  curl -fsSL https://raw.githubusercontent.com/nbafrank/uvr/main/install.sh | sh\n"
+            ),
+            "{fresh_clone}"
+        );
+
+        // A companion package in the project library turns on the
+        // uvr::install_uvr() alternative.
+        let companion = dir.join(".uvr/library/uvr");
+        std::fs::create_dir_all(&companion).unwrap();
+        std::fs::write(
+            companion.join("DESCRIPTION"),
+            "Package: uvr\nVersion: 0.0.0\n",
+        )
+        .unwrap();
+
+        let missing = r_startup_stderr(dir, &r_bin, &rscript_bin, true, &without_uvr);
+        assert!(
+            missing.contains(
+                "uvr: uvr command not found. Run uvr::install_uvr(), or install it in a terminal with:\n  curl -fsSL https://raw.githubusercontent.com/nbafrank/uvr/main/install.sh | sh\n"
+            ),
+            "{missing}"
+        );
+        assert!(!missing.contains("Error"), "{missing}");
+
+        // Rscript (non-interactive) stays silent even without uvr.
+        let batch = r_startup_stderr(dir, &r_bin, &rscript_bin, false, &without_uvr);
+        assert!(!batch.contains("command not found"), "{batch}");
+
+        // A directory named `uvr` on PATH is not a binary; a regular file silences the hint.
+        let dir_clash = dir.join("dir-clash");
+        std::fs::create_dir_all(dir_clash.join("uvr")).unwrap();
+        let with_dir_only = std::env::join_paths(
+            std::iter::once(dir_clash).chain(std::env::split_paths(&without_uvr)),
+        )
+        .unwrap();
+        let still_missing = r_startup_stderr(dir, &r_bin, &rscript_bin, true, &with_dir_only);
+        assert!(
+            still_missing.contains("command not found"),
+            "{still_missing}"
+        );
+
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("uvr"), "").unwrap();
+        let with_uvr =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&without_uvr)))
+                .unwrap();
+        let present = r_startup_stderr(dir, &r_bin, &rscript_bin, true, &with_uvr);
+        assert!(!present.contains("command not found"), "{present}");
+        assert!(present.contains("uvr: library active"), "{present}");
     }
 
     #[test]
