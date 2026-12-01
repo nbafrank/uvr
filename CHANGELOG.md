@@ -81,6 +81,14 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **A Linux binary that cannot find a system library gets a hint** (#270).
+  When R cannot load a package's compiled code during package installation
+  because a system library is missing (`libicui18n.so.74: cannot open shared
+  object file`), the error now names the library and gives the fix: install the
+  system package, or clean the cached binary, remove the package directory, and
+  rebuild with `UVR_NO_BINARY=1`. An R from Nix, as in devbox, does not see the
+  host's libraries, so there rebuilding `.uvr/library` from source is the usual
+  fix.
 
 ## v0.4.8 (2026-10-22)
 

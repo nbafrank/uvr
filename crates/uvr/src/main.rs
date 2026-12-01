@@ -355,6 +355,37 @@ fn hint_for(msg: &str) -> Option<String> {
              toolchain."
         ));
     }
+    if let Some((package_dir, library)) = unloadable_shared_object(msg) {
+        let pkg_name = std::path::Path::new(package_dir)
+            .file_name()
+            .and_then(|s| s.to_str());
+        let is_shipped_r_pkg = package_dir.contains("/lib/R/library/")
+            || package_dir.contains("/lib64/R/library/")
+            || pkg_name.is_some_and(uvr_core::resolver::is_base_package);
+        if is_shipped_r_pkg {
+            return Some(format!(
+                "R could not load the compiled code in {package_dir}: the system library \
+                 `{library}` was not found. Install the system package that provides \
+                 `{library}`."
+            ));
+        }
+        let quoted_dir = shell_quote_if_needed(package_dir);
+        let clean_step = match pkg_name.filter(|n| uvr_core::package_name::is_valid(n)) {
+            Some(pkg) => {
+                format!("`uvr cache clean --package {pkg}` and `rm -rf {quoted_dir}`")
+            }
+            None => format!("`rm -rf {quoted_dir}`"),
+        };
+        return Some(format!(
+            "R could not load the compiled code in {package_dir}: the system library \
+             `{library}` was not found. A Linux binary package links the system libraries \
+             of the distribution that uvr detects. Install the system package that \
+             provides `{library}`, or build this package from source: run {clean_step}, \
+             then run the command again with `UVR_NO_BINARY=1`. An R from Nix (devbox, \
+             for example) does not search the host's library directories, so with that R \
+             remove `.uvr/library` and rebuild from source with `UVR_NO_BINARY=1`."
+        ));
+    }
     let m = msg.to_ascii_lowercase();
     // Checked before the generic network cases: a rejected certificate is
     // a trust problem, and telling the user to check their connection
@@ -412,6 +443,62 @@ fn hint_for(msg: &str) -> Option<String> {
     hint.map(String::from)
 }
 
+fn shell_quote_if_needed(path: &str) -> String {
+    let safe = !path.is_empty()
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'));
+    if safe {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// The package directory and the missing system library from R's dlopen
+/// failure on Linux (#270):
+///
+/// ```text
+/// unable to load shared object '/p/.uvr/library/stringi/libs/stringi.so':
+///   libicui18n.so.74: cannot open shared object file: No such file or directory
+/// ```
+///
+/// `None` when the object R tried to load is itself missing: then the loader
+/// names a path, not a library, and the package install is what is broken.
+fn unloadable_shared_object(msg: &str) -> Option<(&str, &str)> {
+    const LOAD: &str = "unable to load shared object '";
+    const MISSING: &str = ": cannot open shared object file";
+    for chunk in msg.split(LOAD).skip(1) {
+        let mut lines = chunk.lines();
+        let Some(object) = lines.next().and_then(|l| l.strip_suffix("':")) else {
+            continue;
+        };
+        let Some(libs_pos) = object.rfind("/libs/") else {
+            continue;
+        };
+        let package_dir = &object[..libs_pos];
+        // The word just before the loader's text; R puts it on the next line.
+        let Some(dlerror) = lines.next() else {
+            continue;
+        };
+        let Some(missing_pos) = dlerror.find(MISSING) else {
+            continue;
+        };
+        let Some(library) = dlerror[..missing_pos]
+            .split_whitespace()
+            .last()
+            .map(|s| s.trim_start_matches(':'))
+        else {
+            continue;
+        };
+        if library.is_empty() || library.contains('/') {
+            continue;
+        }
+        return Some((package_dir, library));
+    }
+    None
+}
+
 /// The `-std=` flag a compiler refused, from gcc's "unrecognized
 /// command-line option '-std=gnu23'" or clang's "invalid value 'gnu23' in
 /// '-std=gnu23'". Only the error line counts: the build log also echoes
@@ -431,7 +518,7 @@ fn rejected_std_flag(msg: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hint_for, rejected_std_flag};
+    use super::{hint_for, rejected_std_flag, unloadable_shared_object};
 
     #[test]
     fn certificate_failures_get_the_trust_hint_not_a_network_one() {
@@ -478,6 +565,67 @@ mod tests {
             !hint.contains("mac.r-project.org"),
             "misrouted to the missing-toolchain hint: {hint}"
         );
+    }
+
+    #[test]
+    fn a_binary_that_cannot_find_a_system_library_gets_the_source_build_hint() {
+        // #270: a P3M stringi binary under a devbox (Nix) R, verbatim from
+        // the report.
+        let msg = "Failed to install packages after add\n\
+                   Failed to install coefplot\n\
+                   R CMD INSTALL failed for 'coefplot' (exit 1):\n\
+                   Error in dyn.load(file, DLLpath = DLLpath, ...) :\n  \
+                   unable to load shared object '/home/jared/p/.uvr/library/stringi/libs/stringi.so':\n  \
+                   libicui18n.so.74: cannot open shared object file: No such file or directory\n\
+                   Calls: <Anonymous> ... namespaceImport -> loadNamespace -> library.dynam -> dyn.load\n\
+                   Execution halted";
+        let hint = hint_for(msg).expect("an unloadable binary should carry a hint");
+        assert!(hint.contains("`libicui18n.so.74`"), "{hint}");
+        assert!(
+            hint.contains("`uvr cache clean --package stringi`"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("`rm -rf /home/jared/p/.uvr/library/stringi`"),
+            "{hint}"
+        );
+        assert!(hint.contains("UVR_NO_BINARY=1"), "{hint}");
+        assert!(hint.contains("Nix"), "{hint}");
+    }
+
+    #[test]
+    fn shared_object_hint_quotes_paths_and_pairs_each_dlopen_block() {
+        let msg = "unable to load shared object '/p/.uvr/library/first/libs/first.so':\n  \
+                   /p/.uvr/library/first/libs/first.so: undefined symbol: foo_bar\n\
+                   unable to load shared object '/home/o'neil/My Projects/.uvr/library/stringi/libs/stringi.so':\n  \
+                   libicui18n.so.74: cannot open shared object file: No such file or directory";
+        let hint = hint_for(msg).expect("second dlopen block should carry a hint");
+        assert!(!hint.contains("first"), "{hint}");
+        assert!(
+            hint.contains("`rm -rf '/home/o'\\''neil/My Projects/.uvr/library/stringi'`"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn shipped_r_library_gets_system_library_hint_without_rm_rf() {
+        let msg =
+            "unable to load shared object '/opt/R/4.5.1/lib/R/library/tcltk/libs/tcltk.so':\n  \
+                   libtk8.6.so: cannot open shared object file: No such file or directory";
+        let hint = hint_for(msg).expect("shipped R package should still name the missing library");
+        assert!(hint.contains("`libtk8.6.so`"), "{hint}");
+        assert!(!hint.contains("rm -rf"), "{hint}");
+        assert!(!hint.contains("UVR_NO_BINARY"), "{hint}");
+    }
+
+    #[test]
+    fn a_missing_package_object_is_not_blamed_on_a_system_library() {
+        // The package's own .so is gone: the loader names a path, and
+        // installing a system package would not help.
+        let msg = "unable to load shared object '/p/.uvr/library/a/libs/a.so':\n  \
+                   /p/.uvr/library/a/libs/a.so: cannot open shared object file: \
+                   No such file or directory";
+        assert_eq!(unloadable_shared_object(msg), None);
     }
 
     #[test]
