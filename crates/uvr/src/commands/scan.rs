@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use regex::Regex;
 
+use uvr_core::dcf::parse_dcf_fields;
 use uvr_core::project::Project;
 use uvr_core::resolver::is_base_package;
 
@@ -22,8 +23,31 @@ use crate::ui::palette;
 /// `--all` reports every package referenced regardless of manifest
 /// presence; without it we only report the missing set, which is the
 /// signal for "you need to `uvr add` these".
-pub fn run(all: bool) -> Result<()> {
+///
+/// `--add` stops making the user retype that signal and hands the missing
+/// set straight to `uvr add` (#78, #251). Migrating an unmanaged project is
+/// the case both issues describe, and the scanner already knew the answer —
+/// what was missing was a writer.
+///
+/// It composes with `add` rather than writing the manifest itself, so
+/// resolution, the manifest write, the lockfile update, the install and the
+/// rollback-on-failure are all one implementation. That does mean `add`'s
+/// all-or-nothing semantics apply: one name that will not resolve fails the
+/// batch. See the PR discussion on #78 for why a tolerant mode needs
+/// resolver support and is not this change.
+pub async fn run(all: bool, add: bool) -> Result<()> {
     let project = Project::find_cwd().context("Not inside a uvr project")?;
+    if add
+        && matches!(
+            project.manifest_source,
+            uvr_core::project::ManifestSource::Description
+        )
+    {
+        anyhow::bail!(
+            "Found DESCRIPTION without uvr.toml — `uvr scan --add` writes to uvr.toml. \
+             Run `uvr init --here` first, then re-run `uvr scan --add`."
+        );
+    }
     let manifest_deps: BTreeSet<String> = project
         .manifest
         .dependencies
@@ -65,9 +89,15 @@ pub fn run(all: bool) -> Result<()> {
         }
     }
 
+    // A package project refers to itself (`library(mypkg)` in tests and
+    // vignettes). It cannot depend on itself, and `add` would fail on the name
+    // or, worse, resolve a different CRAN package that has it.
+    let own_names = own_package_names(&project);
     let missing: BTreeMap<&str, &Vec<PathBuf>> = found
         .iter()
-        .filter(|(name, _)| !manifest_deps.contains(name.as_str()))
+        .filter(|(name, _)| {
+            !manifest_deps.contains(name.as_str()) && !own_names.contains(name.as_str())
+        })
         .map(|(n, p)| (n.as_str(), p))
         .collect();
 
@@ -123,22 +153,65 @@ pub fn run(all: bool) -> Result<()> {
             palette::dim(&extra)
         );
     }
+    // `--all` is a report of everything, including what is already declared,
+    // so there is nothing to add from it. Only the missing set is actionable.
+    let actionable: Vec<String> = missing.keys().map(|n| (*n).to_string()).collect();
+
+    if add {
+        println!();
+        if !confirm_add(&actionable)? {
+            ui::info("Nothing added.");
+            return Ok(());
+        }
+        // Defaults chosen to match a plain `uvr add <names>`: the jobs
+        // default from `AddArgs`, no dev/bioc/source (a scan cannot tell),
+        // and lock + install left on, since populating a manifest without
+        // resolving it is not the migration anyone asked for.
+        return crate::commands::add::run(
+            actionable, false, false, None, 50, None, false, false, None,
+        )
+        .await;
+    }
+
     if !all && !to_report.is_empty() {
         println!();
         ui::hint(format!(
             "Run {} to add them.",
-            palette::bold(&format!(
-                "uvr add {}",
-                to_report
-                    .iter()
-                    .map(|(n, _)| *n)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )),
+            palette::bold(&format!("uvr add {}", actionable.join(" "))),
         ));
     }
 
     Ok(())
+}
+
+/// The names this project goes by: its manifest name and, in a package source
+/// tree, the `Package:` field of its DESCRIPTION.
+fn own_package_names(project: &Project) -> BTreeSet<String> {
+    let mut names = BTreeSet::from([project.manifest.project.name.clone()]);
+    if let Ok(description) = std::fs::read_to_string(project.root.join("DESCRIPTION")) {
+        names.extend(parse_dcf_fields(&description).remove("Package"));
+    }
+    names
+}
+
+/// Ask before the scan's list goes to `uvr add`: the detectors read text, not
+/// parsed R, so a name can be wrong. Skipped when stdin is not a TTY so CI and
+/// scripts run with the flag alone. The default on Enter is "no".
+fn confirm_add(names: &[String]) -> Result<bool> {
+    use std::io::{self, BufRead, IsTerminal, Write};
+    if !io::stdin().is_terminal() {
+        return Ok(true);
+    }
+    eprint!("  Add {}? [y/N] ", names.join(" "));
+    io::stderr().flush().ok();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() {
+        return Ok(false);
+    }
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn is_scannable(path: &Path) -> bool {
@@ -160,9 +233,20 @@ fn has_scannable_extension(path: &Path) -> bool {
 /// the quotes stay. Raw strings (`r"(...)"`, `R"-[...]-"`) are handled; `\`
 /// escapes in ordinary strings are honoured, and those end at the line.
 fn strip_comments_and_strings(input: &str) -> String {
+    strip_r(input, true)
+}
+
+/// [`strip_comments_and_strings`] with the string contents kept, for the
+/// detectors that must see `library("pkg")`. A `#` inside a string stays, and
+/// a commented-out `library(oldpkg)` goes.
+fn strip_comments(input: &str) -> String {
+    strip_r(input, false)
+}
+
+fn strip_r(input: &str, blank_strings: bool) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let blank = |c: char| if !blank_strings || c == '\n' { c } else { ' ' };
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -221,7 +305,8 @@ fn strip_comments_and_strings(input: &str) -> String {
             while i < chars.len() {
                 let c = chars[i];
                 if c == '\\' && chars.get(i + 1).is_some_and(|&n| n != '\n') {
-                    out.push_str("  ");
+                    out.push(blank(c));
+                    out.push(blank(chars[i + 1]));
                     i += 2;
                     continue;
                 }
@@ -233,7 +318,7 @@ fn strip_comments_and_strings(input: &str) -> String {
                     out.push(c);
                     break;
                 }
-                out.push(' ');
+                out.push(blank(c));
             }
             continue;
         }
@@ -246,10 +331,8 @@ fn strip_comments_and_strings(input: &str) -> String {
 /// Compiled regexes for the R-package name patterns we recognise.
 ///
 /// Patterns are intentionally conservative — we want few false positives
-/// even at the cost of a few false negatives. Comment lines that contain
-/// `library(pkg)` will still match (R doesn't have inline-comment escape
-/// for code mid-string), but that's an acceptable trade-off for a tool
-/// the user re-runs and visually scans.
+/// even at the cost of a few false negatives: `--add` writes what they find
+/// to the manifest, so a wrong name costs more than one extra line of report.
 struct PackageDetector {
     library_or_require: Regex,
     namespace_op: Regex,
@@ -260,14 +343,12 @@ struct PackageDetector {
 
 impl PackageDetector {
     fn new() -> Self {
-        // `library(pkg)` and `require(pkg)`. The package may be quoted
-        // (`library("pkg")`) or bare (`library(pkg)`) — R accepts both
-        // because `library()` uses NSE. `requireNamespace` and
-        // `loadNamespace` use the same convention.
-        let library_or_require = Regex::new(
-            r#"\b(?:library|require|requireNamespace|loadNamespace)\s*\(\s*["']?([A-Za-z][A-Za-z0-9._]*)["']?"#,
-        )
-        .expect("library/require regex compiles");
+        // `library(pkg)` and `require(pkg)` accept bare or quoted names via
+        // NSE; `requireNamespace("pkg")` and `loadNamespace("pkg")` evaluate
+        // their first argument normally so only quoted literals name a package.
+        let library_or_require =
+            Regex::new(r"\b(library|require|requireNamespace|loadNamespace)\s*\(")
+                .expect("library/require regex compiles");
 
         // `pkg::fn` / `pkg:::fn`. Word-boundary on the left avoids matching
         // inside identifiers; the package name follows R's allowed chars.
@@ -311,16 +392,23 @@ impl PackageDetector {
 
     fn extract(&self, content: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        for cap in self.library_or_require.captures_iter(content) {
+        let code = strip_comments(content);
+        let decommented = strip_comments_and_strings(content);
+        for cap in self.library_or_require.captures_iter(&code) {
+            let fn_name = &cap[1];
+            let start = cap.get(0).expect("full match").end();
+            if let Some(pkg) = extract_package_from_call(fn_name, &code[start..]) {
+                found.insert(pkg);
+            }
+        }
+        // Scan `::` / `:::` with strings blanked too, so SQL casts
+        // (`"SELECT id::text"`) and C++ strings (`"std::max"`) do not match.
+        for cap in self.namespace_op.captures_iter(&decommented) {
             if let Some(name) = cap.get(1) {
                 found.insert(name.as_str().to_string());
             }
         }
-        for cap in self.namespace_op.captures_iter(content) {
-            if let Some(name) = cap.get(1) {
-                found.insert(name.as_str().to_string());
-            }
-        }
+        // Roxygen tags live in comments, so this pass needs the raw text.
         for cap in self.roxygen_import.captures_iter(content) {
             if let Some(name) = cap.get(1) {
                 found.insert(name.as_str().to_string());
@@ -328,10 +416,7 @@ impl PackageDetector {
         }
         // Scan `box::use` on comment-stripped source so a commented-out
         // import block can't sweep the live code after it into the
-        // argument list. The other detectors keep running on raw content
-        // (roxygen needs `#'`, and `library`/`::` in comments is an
-        // accepted trade-off).
-        let decommented = strip_comments_and_strings(content);
+        // argument list. Strings go too, so `"box::use(x)"` is no import.
         for cap in self.box_use.captures_iter(&decommented) {
             if let Some(args) = cap.get(1) {
                 for spec in self.box_use_spec.captures_iter(args.as_str()) {
@@ -349,6 +434,157 @@ impl PackageDetector {
     }
 }
 
+fn is_scanned_pkg_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+}
+
+fn balanced_paren_slice(s: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(args: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in args.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&args[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    parts
+}
+
+fn split_named_arg(arg: &str) -> Option<(&str, &str)> {
+    let bytes = arg.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in arg.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                let prev = idx.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+                let next = bytes.get(idx + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || next == Some(b'=') {
+                    continue;
+                }
+                let name = arg[..idx].trim();
+                if is_scanned_pkg_ident(name) {
+                    return Some((name, arg[idx + 1..].trim()));
+                }
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_package_from_call(fn_name: &str, after_open_paren: &str) -> Option<String> {
+    let args = balanced_paren_slice(after_open_paren)?;
+    let mut pkg_expr: Option<&str> = None;
+    let mut first_positional: Option<&str> = None;
+    let mut char_only = false;
+
+    for raw_arg in split_top_level_commas(args) {
+        let trimmed = raw_arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = split_named_arg(trimmed) {
+            match name {
+                // `library(help = stats)` displays help and loads nothing.
+                "help" => return None,
+                "character.only" => {
+                    char_only = !matches!(val, "FALSE" | "F");
+                }
+                "package" => pkg_expr = Some(val),
+                _ => {}
+            }
+        } else if first_positional.is_none() {
+            first_positional = Some(trimmed);
+        }
+    }
+
+    let target = pkg_expr.or(first_positional)?;
+    if target.len() >= 2
+        && ((target.starts_with('"') && target.ends_with('"'))
+            || (target.starts_with('\'') && target.ends_with('\'')))
+    {
+        let inner = &target[1..target.len() - 1];
+        return is_scanned_pkg_ident(inner).then(|| inner.to_string());
+    }
+
+    // Only `library()` and `require()` use NSE on bare symbols.
+    if !matches!(fn_name, "library" | "require") || char_only {
+        return None;
+    }
+    if matches!(target, "TRUE" | "FALSE" | "T" | "F" | "NULL" | "NA") {
+        return None;
+    }
+    is_scanned_pkg_ident(target).then(|| target.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,7 +598,7 @@ library("dplyr")
 require(tidyr)
 require('data.table')
 requireNamespace("rlang")
-loadNamespace(stats)
+loadNamespace("stats")
 "#;
         let found = detector.extract(src);
         assert!(found.contains("ggplot2"));
@@ -471,6 +707,69 @@ box::use(
     }
 
     #[test]
+    fn extract_skips_commented_out_references() {
+        let detector = PackageDetector::new();
+        let found = detector.extract(concat!(
+            "# library(oldpkg)  # removed in 2021\n",
+            "x <- 1 # gone::fn()\n",
+            "x <- \"#1\"; library(afterhash)\n",
+            "library(kept)\n",
+        ));
+        assert!(found.contains("kept"), "got {found:?}");
+        assert!(found.contains("afterhash"), "got {found:?}");
+        assert!(!found.contains("oldpkg"), "got {found:?}");
+        assert!(!found.contains("gone"), "got {found:?}");
+    }
+
+    #[test]
+    fn extract_skips_character_only_variables() {
+        let detector = PackageDetector::new();
+        let found = detector.extract(concat!(
+            "for (p in pkgs) library(p, character.only = TRUE)\n",
+            "require(q,\n  character.only = T)\n",
+            "library(r, lib.loc = .libPaths()[1], character.only = TRUE)\n",
+            "requireNamespace(ns_var, quietly = TRUE)\n",
+            "loadNamespace(ns_var2)\n",
+            "library(help = stats)\n",
+            "library(package = \"namedpkg\")\n",
+            "library(quietly = TRUE, package = barepkg)\n",
+            "sql <- \"SELECT id::text FROM items\"\n",
+            "cpp <- \"std::max(a, b)\"\n",
+            "library(\"literal\", character.only = TRUE)\n",
+            "library(plain, quietly = TRUE)\n",
+        ));
+        assert!(found.contains("literal"), "got {found:?}");
+        assert!(found.contains("plain"), "got {found:?}");
+        assert!(found.contains("namedpkg"), "got {found:?}");
+        assert!(found.contains("barepkg"), "got {found:?}");
+        for skipped in [
+            "p", "q", "r", "ns_var", "ns_var2", "help", "package", "quietly", "id", "std",
+        ] {
+            assert!(!found.contains(skipped), "{skipped} leaked into {found:?}");
+        }
+    }
+
+    #[test]
+    fn own_names_include_the_description_package() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("uvr.toml"),
+            "[project]\nname = \"tomlname\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("DESCRIPTION"),
+            "Package: descname\nVersion: 1.0.0\n",
+        )
+        .unwrap();
+        let project = Project::find(dir.path()).unwrap();
+        assert_eq!(
+            own_package_names(&project),
+            BTreeSet::from(["tomlname".to_string(), "descname".to_string()])
+        );
+    }
+
+    #[test]
     fn extract_box_use_ignores_imports_inside_strings() {
         let detector = PackageDetector::new();
         let src = concat!(
@@ -517,8 +816,7 @@ box::use(
     fn extract_box_use_ignores_commented_out_block() {
         // A whole `box::use` block that is commented out must not leak its
         // package names, nor sweep the live code after it into the
-        // argument list. (`box` itself still appears via the namespace
-        // operator detector, which runs on raw source.)
+        // argument list.
         let detector = PackageDetector::new();
         let src = "# box::use(dplyr,\n#   tidyr)\nresult <- transform(df)\n";
         let found = detector.extract(src);
