@@ -112,6 +112,11 @@ Pure tracking section — fixes and small features land here between tags.
   says "No binary repo"; it says that the locked version has no binary and that
   the build can take many minutes. This makes the wait visible and does not
   shorten it.
+- **README Rationale now notes `ir` and `rpx`** (#126). Each note uses the
+  tool's own README and repository data. The last sentence of the `ir` note
+  is a comparison with the "Standalone scripts" section of `uvr`'s README.
+  The line after the list now names `renv`, `pak`, `rv` and `rig`, not "all
+  of the above". The feature matrix does not change.
 
 ## v0.4.8 (2026-10-22)
 
