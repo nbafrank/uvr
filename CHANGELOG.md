@@ -81,6 +81,11 @@ Pure tracking section — fixes and small features land here between tags.
 - **Distro suite maintenance:** refreshed the RHEL, Rocky, AlmaLinux and
   Oracle Linux 9.9 / 10.3 image versions, and made the code clean under
   Rust 1.100's clippy.
+- **`uvr import DESCRIPTION` (#78):** `uvr import` now auto-detects R package
+  `DESCRIPTION` files (by filename) and routes them through the existing DCF
+  parser (`Imports`, `Depends`, `Suggests`, `Remotes`, `Package`, and R
+  version constraints), supporting both new manifests and non-destructive
+  merging into an existing `uvr.toml`.
 
 ## v0.4.8 (2026-10-22)
 

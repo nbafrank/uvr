@@ -89,7 +89,7 @@ pub enum Commands {
     /// Export lockfile to other formats (e.g. renv.lock)
     Export(ExportArgs),
 
-    /// Import packages from an renv.lock file
+    /// Import packages from an renv.lock or DESCRIPTION file
     Import(ImportArgs),
 
     /// Scan project R/Rmd/Qmd files for package usage missing from uvr.toml
@@ -453,7 +453,7 @@ pub struct ExportArgs {
 
 #[derive(Debug, Args)]
 pub struct ImportArgs {
-    /// Path to renv.lock file (defaults to ./renv.lock).
+    /// Path to renv.lock or DESCRIPTION file (defaults to ./renv.lock).
     /// Equivalent to `--input` / `-i`; mirrors `uvr export -o <FILE>` (#71).
     pub path: Option<String>,
 

@@ -45,6 +45,57 @@ use crate::ide::Ide;
 use crate::ui;
 use crate::ui::palette;
 
+/// True when the input path names an R package `DESCRIPTION` file (#78).
+fn is_description_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("DESCRIPTION"))
+}
+
+enum ImportOutcome {
+    Renv {
+        cran_count: usize,
+        custom_count: usize,
+        bioc_count: usize,
+        github_count: usize,
+        custom_sources: Vec<PackageSource>,
+        skipped: Vec<String>,
+        r_version: Option<String>,
+    },
+    Description {
+        dep_count: usize,
+        dev_count: usize,
+        r_version: Option<String>,
+    },
+}
+
+fn merge_description_manifest(
+    target: &mut Manifest,
+    imported: Manifest,
+    name_override: Option<&str>,
+) -> (usize, usize) {
+    if let Some(n) = name_override {
+        target.project.name = n.to_string();
+    }
+    let mut dep_count = 0;
+    for (pkg, spec) in imported.dependencies {
+        if target.dependencies.contains_key(&pkg) || target.dev_dependencies.contains_key(&pkg) {
+            continue;
+        }
+        target.add_dep(pkg, spec, false);
+        dep_count += 1;
+    }
+    let mut dev_count = 0;
+    for (pkg, spec) in imported.dev_dependencies {
+        if target.dependencies.contains_key(&pkg) || target.dev_dependencies.contains_key(&pkg) {
+            continue;
+        }
+        target.add_dep(pkg, spec, true);
+        dev_count += 1;
+    }
+    (dep_count, dev_count)
+}
+
 pub async fn run(
     path: Option<String>,
     name: Option<String>,
@@ -61,158 +112,215 @@ pub async fn run(
     if let Some(n) = name.as_deref() {
         validate_project_name(n)?;
     }
-    // Find the renv.lock file
-    let renv_path = path.unwrap_or_else(|| "renv.lock".to_string());
-    let renv_path = Path::new(&renv_path);
+    // Find the input file (defaults to ./renv.lock; DESCRIPTION is auto-detected by filename)
+    let input_arg = path.unwrap_or_else(|| "renv.lock".to_string());
+    let input_path = Path::new(&input_arg);
 
-    if !renv_path.exists() {
+    if !input_path.exists() {
         anyhow::bail!(
             "File not found: {}. Specify the path with `uvr import <path>`",
-            renv_path.display()
+            input_path.display()
         );
     }
 
     // Load existing manifest if present, otherwise create a new one
     let merge_mode = Path::new("uvr.toml").exists();
-    let content = std::fs::read_to_string(renv_path)
-        .with_context(|| format!("Failed to read {}", renv_path.display()))?;
-    let renv_lock: RenvLock =
-        serde_json::from_str(&content).context("Failed to parse renv.lock as JSON")?;
-
-    // Extract R version. renv.lock records the R the lock was made with, not
-    // a requirement: write it as a floor, since a bare version in uvr.toml
-    // pins R exactly (#320) and the recorded R is rarely the one installed.
-    let r_version = if renv_lock.r.version.is_empty() {
-        None
-    } else {
-        Some(format!(">={}", renv_lock.r.version))
-    };
-
+    let content = std::fs::read_to_string(input_path)
+        .with_context(|| format!("Failed to read {}", input_path.display()))?;
     let cwd = std::env::current_dir().context("Cannot determine current directory")?;
 
-    let mut manifest = if merge_mode {
-        let manifest_path = cwd.join(MANIFEST_FILE);
-        let existing =
-            std::fs::read_to_string(&manifest_path).context("Failed to read existing uvr.toml")?;
-        let mut m = existing
-            .parse::<Manifest>()
-            .context("Failed to parse existing uvr.toml")?;
-        // #77 — `--name` overrides the existing manifest's project name
-        // when merging. Without this, `uvr import --name foo` against a
-        // pre-existing uvr.toml silently kept the old name.
-        if let Some(n) = &name {
-            m.project.name = n.clone();
+    let (manifest, outcome) = if is_description_path(input_path) {
+        let mut imported = Manifest::from_description_str(&content)
+            .with_context(|| format!("Failed to parse {}", input_path.display()))?;
+        if merge_mode {
+            let manifest_path = cwd.join(MANIFEST_FILE);
+            let existing = std::fs::read_to_string(&manifest_path)
+                .context("Failed to read existing uvr.toml")?;
+            let mut m = existing
+                .parse::<Manifest>()
+                .context("Failed to parse existing uvr.toml")?;
+            let r_version = imported.project.r_version.clone();
+            let (dep_count, dev_count) =
+                merge_description_manifest(&mut m, imported, name.as_deref());
+            (
+                m,
+                ImportOutcome::Description {
+                    dep_count,
+                    dev_count,
+                    r_version,
+                },
+            )
+        } else {
+            if let Some(n) = &name {
+                imported.project.name = n.clone();
+            } else if imported.project.name.is_empty() {
+                imported.project.name = cwd
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "imported-project".to_string());
+            }
+            let dep_count = imported.dependencies.len();
+            let dev_count = imported.dev_dependencies.len();
+            let r_version = imported.project.r_version.clone();
+            (
+                imported,
+                ImportOutcome::Description {
+                    dep_count,
+                    dev_count,
+                    r_version,
+                },
+            )
         }
-        m
     } else {
-        // Project name: explicit `--name` (#77) wins over the cwd basename.
-        let project_name = name.clone().unwrap_or_else(|| {
-            cwd.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "imported-project".to_string())
-        });
-        Manifest::new(&project_name, r_version.clone())
-    };
+        let renv_lock: RenvLock =
+            serde_json::from_str(&content).context("Failed to parse renv.lock as JSON")?;
 
-    // Import packages — all become direct dependencies since renv.lock
-    // doesn't distinguish direct vs transitive deps.
-    let mut cran_count = 0;
-    let mut custom_count = 0;
-    let mut bioc_count = 0;
-    let mut github_count = 0;
-    let mut skipped = Vec::new();
-
-    let mut custom_sources: Vec<PackageSource> = Vec::new();
-
-    for (name, pkg) in &renv_lock.packages {
-        let spec = match pkg.source.as_str() {
-            "Repository" => {
-                // Check if this is a non-CRAN repository
-                let mut is_custom = false;
-                if let Some(ref repo_url) = pkg.repository {
-                    let is_cran = repo_url.eq_ignore_ascii_case("CRAN")
-                        || repo_url.eq_ignore_ascii_case("RSPM")
-                        || repo_url.contains("cran.r-project.org")
-                        || repo_url.contains("cran.rstudio.com")
-                        || repo_url.contains("packagemanager.posit.co")
-                        || repo_url.contains("packagemanager.rstudio.com");
-                    if !is_cran {
-                        is_custom = true;
-                        // Extract hostname as source name (e.g. "https://rpolars.r-universe.dev" -> "rpolars.r-universe.dev")
-                        let source_name = repo_url
-                            .strip_prefix("https://")
-                            .or_else(|| repo_url.strip_prefix("http://"))
-                            .and_then(|s| s.split('/').next())
-                            .unwrap_or(repo_url)
-                            .to_string();
-                        // Add to custom sources if not already present
-                        if !custom_sources.iter().any(|s| s.url == *repo_url)
-                            && !manifest.sources.iter().any(|s| s.url == *repo_url)
-                        {
-                            custom_sources.push(PackageSource {
-                                name: source_name,
-                                url: repo_url.clone(),
-                            });
-                        }
-                    }
-                }
-                if is_custom {
-                    custom_count += 1;
-                } else {
-                    cran_count += 1;
-                }
-                DependencySpec::Version("*".to_string())
-            }
-            "Bioconductor" => {
-                bioc_count += 1;
-                DependencySpec::Detailed(DetailedDep {
-                    bioc: Some(true),
-                    ..Default::default()
-                })
-            }
-            "GitHub" => {
-                github_count += 1;
-                let subdirectory = renv_subdirectory(name, pkg.remote_subdir.as_deref())?;
-                let git = match (&pkg.remote_username, &pkg.remote_repo) {
-                    (Some(user), Some(repo)) => Some(format!("{user}/{repo}")),
-                    _ => None,
-                };
-                if git.is_none() {
-                    skipped.push(name.clone());
-                    continue;
-                }
-                // Prefer RemoteSha (exact commit) over RemoteRef (branch name)
-                // to preserve the exact pin from renv.lock.
-                let rev = pkg
-                    .remote_sha
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| pkg.remote_ref.clone());
-                DependencySpec::Detailed(DetailedDep {
-                    git,
-                    rev,
-                    subdirectory,
-                    ..Default::default()
-                })
-            }
-            other => {
-                skipped.push(format!("{name} (source: {other})"));
-                continue;
-            }
+        // Extract R version. renv.lock records the R the lock was made with, not
+        // a requirement: write it as a floor, since a bare version in uvr.toml
+        // pins R exactly (#320) and the recorded R is rarely the one installed.
+        let r_version = if renv_lock.r.version.is_empty() {
+            None
+        } else {
+            Some(format!(">={}", renv_lock.r.version))
         };
 
-        // In merge mode, don't overwrite deps the user already configured
-        if merge_mode && manifest.dependencies.contains_key(name) {
-            continue;
-        }
-        manifest.add_dep(name.clone(), spec, false);
-    }
+        let mut manifest = if merge_mode {
+            let manifest_path = cwd.join(MANIFEST_FILE);
+            let existing = std::fs::read_to_string(&manifest_path)
+                .context("Failed to read existing uvr.toml")?;
+            let mut m = existing
+                .parse::<Manifest>()
+                .context("Failed to parse existing uvr.toml")?;
+            // #77 — `--name` overrides the existing manifest's project name
+            // when merging. Without this, `uvr import --name foo` against a
+            // pre-existing uvr.toml silently kept the old name.
+            if let Some(n) = &name {
+                m.project.name = n.clone();
+            }
+            m
+        } else {
+            // Project name: explicit `--name` (#77) wins over the cwd basename.
+            let project_name = name.clone().unwrap_or_else(|| {
+                cwd.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "imported-project".to_string())
+            });
+            Manifest::new(&project_name, r_version.clone())
+        };
 
-    // Add discovered custom sources to manifest
-    if !custom_sources.is_empty() {
-        manifest.sources.extend(custom_sources.clone());
-    }
+        // Import packages — all become direct dependencies since renv.lock
+        // doesn't distinguish direct vs transitive deps.
+        let mut cran_count = 0;
+        let mut custom_count = 0;
+        let mut bioc_count = 0;
+        let mut github_count = 0;
+        let mut skipped = Vec::new();
+
+        let mut custom_sources: Vec<PackageSource> = Vec::new();
+
+        for (pkg_name, pkg) in &renv_lock.packages {
+            let spec = match pkg.source.as_str() {
+                "Repository" => {
+                    // Check if this is a non-CRAN repository
+                    let mut is_custom = false;
+                    if let Some(ref repo_url) = pkg.repository {
+                        let is_cran = repo_url.eq_ignore_ascii_case("CRAN")
+                            || repo_url.eq_ignore_ascii_case("RSPM")
+                            || repo_url.contains("cran.r-project.org")
+                            || repo_url.contains("cran.rstudio.com")
+                            || repo_url.contains("packagemanager.posit.co")
+                            || repo_url.contains("packagemanager.rstudio.com");
+                        if !is_cran {
+                            is_custom = true;
+                            // Extract hostname as source name (e.g. "https://rpolars.r-universe.dev" -> "rpolars.r-universe.dev")
+                            let source_name = repo_url
+                                .strip_prefix("https://")
+                                .or_else(|| repo_url.strip_prefix("http://"))
+                                .and_then(|s| s.split('/').next())
+                                .unwrap_or(repo_url)
+                                .to_string();
+                            // Add to custom sources if not already present
+                            if !custom_sources.iter().any(|s| s.url == *repo_url)
+                                && !manifest.sources.iter().any(|s| s.url == *repo_url)
+                            {
+                                custom_sources.push(PackageSource {
+                                    name: source_name,
+                                    url: repo_url.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if is_custom {
+                        custom_count += 1;
+                    } else {
+                        cran_count += 1;
+                    }
+                    DependencySpec::Version("*".to_string())
+                }
+                "Bioconductor" => {
+                    bioc_count += 1;
+                    DependencySpec::Detailed(DetailedDep {
+                        bioc: Some(true),
+                        ..Default::default()
+                    })
+                }
+                "GitHub" => {
+                    github_count += 1;
+                    let subdirectory = renv_subdirectory(pkg_name, pkg.remote_subdir.as_deref())?;
+                    let git = match (&pkg.remote_username, &pkg.remote_repo) {
+                        (Some(user), Some(repo)) => Some(format!("{user}/{repo}")),
+                        _ => None,
+                    };
+                    if git.is_none() {
+                        skipped.push(pkg_name.clone());
+                        continue;
+                    }
+                    // Prefer RemoteSha (exact commit) over RemoteRef (branch name)
+                    // to preserve the exact pin from renv.lock.
+                    let rev = pkg
+                        .remote_sha
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| pkg.remote_ref.clone());
+                    DependencySpec::Detailed(DetailedDep {
+                        git,
+                        rev,
+                        subdirectory,
+                        ..Default::default()
+                    })
+                }
+                other => {
+                    skipped.push(format!("{pkg_name} (source: {other})"));
+                    continue;
+                }
+            };
+
+            // In merge mode, don't overwrite deps the user already configured
+            if merge_mode && manifest.dependencies.contains_key(pkg_name) {
+                continue;
+            }
+            manifest.add_dep(pkg_name.clone(), spec, false);
+        }
+
+        // Add discovered custom sources to manifest
+        if !custom_sources.is_empty() {
+            manifest.sources.extend(custom_sources.clone());
+        }
+
+        (
+            manifest,
+            ImportOutcome::Renv {
+                cran_count,
+                custom_count,
+                bioc_count,
+                github_count,
+                custom_sources,
+                skipped,
+                r_version,
+            },
+        )
+    };
 
     // Write uvr.toml and create project structure
     let manifest_path = cwd.join(MANIFEST_FILE);
@@ -271,48 +379,75 @@ pub async fn run(
     if merge_mode {
         ui::success(format!(
             "Merged from {} into existing uvr.toml",
-            palette::pkg(renv_path.display().to_string()),
+            palette::pkg(input_path.display().to_string()),
         ));
     } else {
         ui::success(format!(
             "Imported from {}",
-            palette::pkg(renv_path.display().to_string()),
+            palette::pkg(input_path.display().to_string()),
         ));
     }
-    let mut counts = format!("{cran_count} CRAN");
-    if custom_count > 0 {
-        counts.push_str(&format!(", {custom_count} custom"));
-    }
-    if bioc_count > 0 {
-        counts.push_str(&format!(", {bioc_count} Bioconductor"));
-    }
-    if github_count > 0 {
-        counts.push_str(&format!(", {github_count} GitHub"));
-    }
-    ui::bullet_dim(format!("{counts} package(s)"));
-    if !custom_sources.is_empty() {
-        let names: Vec<_> = custom_sources
-            .iter()
-            .map(|s| uvr_core::auth::redact_url(&s.url))
-            .collect();
-        println!(
-            "  {} Added {} custom source(s): {}",
-            palette::added(ui::glyph::add()),
-            custom_sources.len(),
-            names.join(", ")
-        );
-    }
-    if !skipped.is_empty() {
-        println!(
-            "  {} Skipped {} package(s): {}",
-            palette::warn(ui::glyph::warn()),
-            skipped.len(),
-            skipped.join(", ")
-        );
-    }
-
-    if let Some(ref ver) = r_version {
-        ui::bullet_dim(format!("R version: {ver}"));
+    match outcome {
+        ImportOutcome::Renv {
+            cran_count,
+            custom_count,
+            bioc_count,
+            github_count,
+            custom_sources,
+            skipped,
+            r_version,
+        } => {
+            let mut counts = format!("{cran_count} CRAN");
+            if custom_count > 0 {
+                counts.push_str(&format!(", {custom_count} custom"));
+            }
+            if bioc_count > 0 {
+                counts.push_str(&format!(", {bioc_count} Bioconductor"));
+            }
+            if github_count > 0 {
+                counts.push_str(&format!(", {github_count} GitHub"));
+            }
+            ui::bullet_dim(format!("{counts} package(s)"));
+            if !custom_sources.is_empty() {
+                let names: Vec<_> = custom_sources
+                    .iter()
+                    .map(|s| uvr_core::auth::redact_url(&s.url))
+                    .collect();
+                println!(
+                    "  {} Added {} custom source(s): {}",
+                    palette::added(ui::glyph::add()),
+                    custom_sources.len(),
+                    names.join(", ")
+                );
+            }
+            if !skipped.is_empty() {
+                println!(
+                    "  {} Skipped {} package(s): {}",
+                    palette::warn(ui::glyph::warn()),
+                    skipped.len(),
+                    skipped.join(", ")
+                );
+            }
+            if let Some(ref ver) = r_version {
+                ui::bullet_dim(format!("R version: {ver}"));
+            }
+        }
+        ImportOutcome::Description {
+            dep_count,
+            dev_count,
+            r_version,
+        } => {
+            if dev_count > 0 {
+                ui::bullet_dim(format!(
+                    "{dep_count} dependency(ies), {dev_count} dev dependency(ies)"
+                ));
+            } else {
+                ui::bullet_dim(format!("{dep_count} dependency(ies)"));
+            }
+            if let Some(ref ver) = r_version {
+                ui::bullet_dim(format!("R version: {ver}"));
+            }
+        }
     }
 
     if lock {
@@ -488,9 +623,73 @@ struct RenvPackage {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        renv_subdirectory, rprofile_has_renv_hook, strip_renv_hook, validate_project_name,
+        is_description_path, merge_description_manifest, renv_subdirectory, rprofile_has_renv_hook,
+        strip_renv_hook, validate_project_name,
     };
+    use uvr_core::manifest::{DependencySpec, Manifest};
+
+    #[test]
+    fn is_description_path_matches_basename_case_insensitively() {
+        assert!(is_description_path(Path::new("DESCRIPTION")));
+        assert!(is_description_path(Path::new("./DESCRIPTION")));
+        assert!(is_description_path(Path::new("pkg/DESCRIPTION")));
+        assert!(is_description_path(Path::new("description")));
+        assert!(!is_description_path(Path::new("renv.lock")));
+        assert!(!is_description_path(Path::new("DESCRIPTION.bak")));
+    }
+
+    #[test]
+    fn merge_description_manifest_preserves_existing_deps_and_applies_name() {
+        let mut target = Manifest::new("old-name", Some(">=4.3".into()));
+        target.add_dep(
+            "dplyr".into(),
+            DependencySpec::Version(">=1.1.0".into()),
+            false,
+        );
+        target.add_dep(
+            "testthat".into(),
+            DependencySpec::Version(">=3.0.0".into()),
+            true,
+        );
+
+        let imported = Manifest::from_description_str(
+            "Package: mypkg\n\
+             Imports: dplyr (>= 1.0.0), glue (>= 1.6.0)\n\
+             Suggests: testthat, knitr\n",
+        )
+        .unwrap();
+
+        let (deps, devs) = merge_description_manifest(&mut target, imported, Some("new-name"));
+        assert_eq!(target.project.name, "new-name");
+        assert_eq!(deps, 1);
+        assert_eq!(devs, 1);
+        // Existing constraints are never clobbered.
+        assert_eq!(
+            target
+                .dependencies
+                .get("dplyr")
+                .and_then(|s| s.version_req()),
+            Some(">=1.1.0")
+        );
+        assert_eq!(
+            target
+                .dependencies
+                .get("glue")
+                .and_then(|s| s.version_req()),
+            Some(">=1.6.0")
+        );
+        assert!(target.dev_dependencies.contains_key("knitr"));
+        assert_eq!(
+            target
+                .dev_dependencies
+                .get("testthat")
+                .and_then(|s| s.version_req()),
+            Some(">=3.0.0")
+        );
+    }
 
     #[test]
     fn renv_subdirectory_maps_absent_and_empty_to_root() {
