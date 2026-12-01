@@ -889,20 +889,27 @@ async fn install_from_lockfile_with_r(
         _ => None,
     };
 
-    // Sync-time only: UVR_REPOS env-injected sources are added here so a
-    // CI runner can swap binary mirrors at install time without changing
-    // uvr.toml or contaminating uvr.lock. Lock-time (lock.rs) only sees
-    // uvr.toml's [[sources]], so the lockfile stays reproducible across
-    // environments.
+    // Sync-time sources, highest priority first:
+    // 1. UVR_REPOS env-injected repos (sync-time only; never contaminates uvr.lock)
+    // 2. Project uvr.toml [[sources]]
+    // 3. User and system uvr.toml [[sources]] (#322)
+    // 4. Configured default-index / UVR_DEFAULT_INDEX (#322), so an internal
+    //    binary-capable PPM serves binaries and receives repository credentials.
+    let global = uvr_core::config::GlobalConfig::load()?.config;
     let env_repos = uvr_core::env_vars::repos().unwrap_or_default();
-    let combined_sources: Vec<uvr_core::manifest::PackageSource> = env_repos
+    let mut combined_sources: Vec<uvr_core::manifest::PackageSource> = env_repos
         .iter()
         .map(|r| uvr_core::manifest::PackageSource {
             name: r.name.clone(),
             url: r.url.clone(),
         })
-        .chain(project.manifest.sources.iter().cloned())
+        .chain(global.merge_sources(&project.manifest.sources))
         .collect();
+    if let Some(default_src) = global.default_index_source() {
+        if !combined_sources.iter().any(|s| s.name == default_src.name) {
+            combined_sources.push(default_src);
+        }
+    }
 
     let plans: Vec<PkgPlan> = if cache_misses.iter().any(|p| !is_local(p)) {
         // Re-fetch each [[sources]] (HTTP-cached → 304 normally) and partition
@@ -917,11 +924,30 @@ async fn install_from_lockfile_with_r(
             .collect();
 
         // (C) decision: any binary-capable custom source fully replaces P3M
-        // for this sync. P3M is not consulted at all.
+        // for this sync. A configured default-index / UVR_DEFAULT_INDEX also
+        // suppresses public P3M so air-gapped or curated-repo setups never
+        // reach out to packagemanager.posit.co (#322).
         let p3m = if force_source {
             // Nothing to consult: every package takes the source path below.
             None
-        } else if custom_binary.is_empty() {
+        } else if !custom_binary.is_empty() {
+            tracing::info!(
+                "Using {} binary-capable custom source(s); P3M suppressed.",
+                custom_binary.len()
+            );
+            // #205: `-v` names them — "1 custom source(s)" is not enough to
+            // debug why a package resolved (or didn't) to a binary.
+            if tracing::event_enabled!(tracing::Level::DEBUG) {
+                for reg in &custom_binary {
+                    let (name, base) = reg.name_and_base();
+                    ui::bullet_dim(format!("{name} ({})", uvr_core::auth::redact_url(base)));
+                }
+            }
+            None
+        } else if global.default_index.is_some() {
+            tracing::info!("Using configured default index; public P3M suppressed.");
+            None
+        } else {
             match detected_platform {
                 Ok(platform) => {
                     let slug = if matches!(platform, Platform::LinuxX86_64 | Platform::LinuxArm64) {
@@ -944,20 +970,6 @@ async fn install_from_lockfile_with_r(
                 }
                 Err(_) => Some(P3MBinaryIndex::empty()),
             }
-        } else {
-            tracing::info!(
-                "Using {} binary-capable custom source(s); P3M suppressed.",
-                custom_binary.len()
-            );
-            // #205: `-v` names them — "1 custom source(s)" is not enough to
-            // debug why a package resolved (or didn't) to a binary.
-            if tracing::event_enabled!(tracing::Level::DEBUG) {
-                for reg in &custom_binary {
-                    let (name, base) = reg.name_and_base();
-                    ui::bullet_dim(format!("{name} ({})", uvr_core::auth::redact_url(base)));
-                }
-            }
-            None
         };
 
         cache_misses

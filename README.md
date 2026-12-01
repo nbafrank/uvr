@@ -641,6 +641,35 @@ uvr add git::git@bitbucket.org:team/anyPkg.git              # ssh; no ref = the 
 - The host must let git fetch a commit by its SHA (git protocol v2). GitHub, GitLab, Bitbucket and Codeberg do.
 - Not supported yet: a package in a subdirectory (`#subdirectory=`), and `git::` entries in the `Remotes:` field of a package.
 
+### Global configuration and default repository
+
+To point every `uvr` project on a machine at an internal repository (such as a company Posit Package Manager) without adding `[[sources]]` to every `uvr.toml`, configure a user or system `uvr.toml`:
+
+- **User config:** `$XDG_CONFIG_HOME/uvr/uvr.toml` (defaults to `~/.config/uvr/uvr.toml` on Linux/macOS; `%APPDATA%\uvr\uvr.toml` on Windows)
+- **System config:** `/etc/uvr/uvr.toml` on Linux/macOS; `%ProgramData%\uvr\uvr.toml` on Windows
+
+```toml
+# Replace the built-in CRAN index (https://cran.r-project.org) at lock and
+# sync time. Public P3M is also suppressed so air-gapped or curated-repo
+# environments never reach out to cran.r-project.org or packagemanager.posit.co.
+default-index = "https://ppm.corp.example/cran/latest"
+
+# Extra CRAN-like repositories checked after project [[sources]] and before
+# Bioconductor and the default index.
+[[sources]]
+name = "internal"
+url = "https://ppm.corp.example/internal/latest"
+```
+
+- **Precedence:** `UVR_DEFAULT_INDEX` overrides `default-index` from user config, which overrides system config. For `[[sources]]`, project `uvr.toml` comes first, then user config, then system config (deduplicated by `name`).
+- **Environment variables:**
+  - `UVR_DEFAULT_INDEX=<url>` replaces the default CRAN index without a config file.
+  - `UVR_CONFIG_FILE=<path>` uses an explicit config file instead of the user config location (errors if missing).
+  - `UVR_NO_CONFIG=1` ignores both user and system config files (explicit environment variables like `UVR_DEFAULT_INDEX` still apply).
+- **Reproducible lockfiles:** `uvr.lock` records each package's resolved source and concrete download URL, and global configuration is not part of `uvr.toml`'s lock fingerprint. Collaborators without the global config file can still run `uvr sync --frozen`.
+- **Authentication:** Repository credentials work identically to project `[[sources]]`: use `UVR_REPO_TOKEN_<NAME>` / `UVR_REPO_USER_<NAME>` + `UVR_REPO_PASSWORD_<NAME>` (with `NAME = DEFAULT` for `default-index` / `UVR_DEFAULT_INDEX`) or `~/.netrc`.
+- Unlike `UVR_REPOS` (which is sync-time only for swapping binary mirrors), global `[[sources]]` and `default-index` apply at both `uvr lock` / `uvr add` time and `uvr sync` time.
+
 ### Private repositories
 
 A `[[sources]]` entry adds a CRAN-like repository (for example, a private Posit Package Manager or an internal mirror). `uvr.toml` names the repository. It never holds the secret: uvr reads the credential from the environment, keyed by the repository name.
