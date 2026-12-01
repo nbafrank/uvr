@@ -823,6 +823,91 @@ fn test_import_merges_into_existing_manifest() {
 }
 
 #[test]
+fn test_import_from_description_creates_manifest() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("DESCRIPTION"),
+        "Package: demopkg\n\
+         Title: Demo Package\n\
+         Depends: R (>= 4.2.0), Matrix\n\
+         Imports: glue (>= 1.6.0), rlang\n\
+         Suggests: testthat (>= 3.0.0)\n\
+         Remotes: r-lib/rlang@v1.1.0\n",
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .args(["import", "DESCRIPTION"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Imported from DESCRIPTION"))
+        .stdout(predicate::str::contains(
+            "3 dependency(ies), 1 dev dependency(ies)",
+        ))
+        .stdout(predicate::str::contains("R version: >=4.2.0"));
+
+    let manifest = uvr_core::manifest::Manifest::from_file(&dir.path().join("uvr.toml")).unwrap();
+    assert_eq!(manifest.project.name, "demopkg");
+    assert_eq!(manifest.project.r_version.as_deref(), Some(">=4.2.0"));
+    assert_eq!(
+        manifest
+            .dependencies
+            .get("glue")
+            .and_then(|s| s.version_req()),
+        Some(">=1.6.0")
+    );
+    assert!(manifest.dependencies.contains_key("Matrix"));
+    assert!(matches!(
+        manifest.dependencies.get("rlang"),
+        Some(uvr_core::manifest::DependencySpec::Detailed(d)) if d.git.as_deref() == Some("r-lib/rlang")
+    ));
+    assert!(manifest.dev_dependencies.contains_key("testthat"));
+    assert!(dir.path().join(".uvr").join("library").exists());
+}
+
+#[test]
+fn test_import_from_description_merges_without_overwriting_existing_deps() {
+    let dir = init_project("desc-merge");
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"desc-merge\"\n\n[dependencies]\nglue = \">=1.7.0\"\n",
+    )
+    .unwrap();
+    let sub = dir.path().join("pkg");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(
+        sub.join("DESCRIPTION"),
+        "Package: otherpkg\n\
+         Imports: glue (>= 1.4.0), cli\n\
+         Suggests: testthat\n",
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .args(["import", "-i", "pkg/DESCRIPTION", "--name", "renamed-proj"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Merged from"))
+        .stdout(predicate::str::contains(
+            "1 dependency(ies), 1 dev dependency(ies)",
+        ));
+
+    let manifest = uvr_core::manifest::Manifest::from_file(&dir.path().join("uvr.toml")).unwrap();
+    assert_eq!(manifest.project.name, "renamed-proj");
+    assert_eq!(
+        manifest
+            .dependencies
+            .get("glue")
+            .and_then(|s| s.version_req()),
+        Some(">=1.7.0")
+    );
+    assert!(manifest.dependencies.contains_key("cli"));
+    assert!(manifest.dev_dependencies.contains_key("testthat"));
+}
+
+#[test]
 fn test_import_fails_if_no_renv_lock() {
     let dir = TempDir::new().unwrap();
     uvr_cmd()

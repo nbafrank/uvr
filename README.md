@@ -293,7 +293,7 @@ or to the repository root.
 | `uvr r find [constraint]` | Print the path to the newest R that satisfies the constraint; with no constraint, the R the project uses. Exits non-zero if none matches |
 | `uvr export` | Export lockfile to renv.lock format |
 | `uvr export -o renv.lock` | Export to a file |
-| `uvr import` | Import packages from an renv.lock file |
+| `uvr import [path]` | Import packages from an `renv.lock` (default) or `DESCRIPTION` file |
 | `uvr import --lock` | Import and immediately resolve + install |
 | `uvr upgrade` | Update uvr itself to the latest GitHub release (alias: `uvr self-update`) |
 | `uvr doctor` | Diagnose environment issues (R, build tools, project status) |
