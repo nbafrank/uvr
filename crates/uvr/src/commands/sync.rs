@@ -510,6 +510,31 @@ enum Prune {
 /// install, so the two can never observe different Rs. `prune` opts in to
 /// removing unused packages after a successful install (sync only).
 #[allow(clippy::too_many_arguments)]
+/// The library to install into, created if it is missing.
+///
+/// `uvr sync` creates it before it gets here, but `add`, `import` and
+/// `update` do not, and `.uvr/` is gitignored, so in a fresh clone the
+/// library does not exist yet. `R CMD INSTALL` then fails with "cannot cd to
+/// directory" and a binary install cannot create its staging directory.
+fn prepare_library(
+    project: &Project,
+    library_override: Option<&std::path::Path>,
+) -> Result<PathBuf> {
+    match library_override {
+        Some(lib) => {
+            std::fs::create_dir_all(lib)
+                .with_context(|| format!("Failed to create library dir: {}", lib.display()))?;
+            Ok(lib.to_path_buf())
+        }
+        None => {
+            project
+                .ensure_library_dir()
+                .context("Failed to create .uvr/library/")?;
+            Ok(project.library_path())
+        }
+    }
+}
+
 async fn install_from_lockfile_with_r(
     project: &Project,
     lockfile: &Lockfile,
@@ -521,9 +546,7 @@ async fn install_from_lockfile_with_r(
 ) -> Result<()> {
     validate_lock_identity(lockfile)?;
 
-    let library = library_override
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| project.library_path());
+    let library = prepare_library(project, library_override)?;
 
     // Self-heal R installs made before the OpenMP shim existed: without it,
     // every P3M binary package built with -fopenmp (Rtsne, dotCall64, mgcv,
@@ -2980,6 +3003,29 @@ mod tests {
         assert!(!looks_like_version(""));
         assert!(!looks_like_version(">=4.0.0"));
         assert!(!looks_like_version("*"));
+    }
+
+    #[test]
+    fn a_missing_library_is_created_before_installing() {
+        // A fresh clone has no `.uvr/` (it is gitignored), and `uvr add`
+        // installs without `uvr sync`'s setup: the library must be created
+        // here, or R CMD INSTALL fails with "cannot cd to directory".
+        let temp = tempfile::TempDir::new().unwrap();
+        uvr_core::manifest::Manifest::new("fresh", None)
+            .write(&temp.path().join("uvr.toml"))
+            .unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        assert!(!project.library_path().exists());
+        assert_eq!(
+            prepare_library(&project, None).unwrap(),
+            project.library_path()
+        );
+        assert!(project.library_path().is_dir());
+        assert!(temp.path().join(".uvr").join(".gitignore").is_file());
+
+        let other = temp.path().join("elsewhere").join("lib");
+        assert_eq!(prepare_library(&project, Some(&other)).unwrap(), other);
+        assert!(other.is_dir());
     }
 
     #[test]

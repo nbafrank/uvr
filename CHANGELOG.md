@@ -15,6 +15,12 @@ Pure tracking section — fixes and small features land here between tags.
   `.zip` binaries; if a filesystem refuses the mode change, uvr warns instead
   of failing the install. Already-installed packages need a reinstall, e.g.
   `uvr sync --ignore-cache`.
+- **`uvr add` works in a fresh clone.** `.uvr/` is gitignored, so a clone
+  has no project library until `uvr sync` creates it, and `uvr add` (also
+  `import` and `update`) installed without creating it first: a source build
+  failed with "cannot cd to directory .uvr/library" and a binary install could
+  not create its staging directory. The install step now creates the library,
+  for every command that uses it.
 - **Linux: `uvr r install` points the wrapper's first `R_HOME_DIR` at
   `lib/R`** (#271). The v0.4.7 rewrite used the install root, which is
   R_HOME on macOS but not on Linux, so Positron still failed to start a
