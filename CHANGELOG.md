@@ -141,6 +141,12 @@ Pure tracking section — fixes and small features land here between tags.
   pins, and custom binary repositories missed four-part packages. All four
   paths now use `parse_locked_version`, which keeps already-normalized semver
   as-is and falls back to `normalize_version` only for unnormalized R versions.
+- **Debian/Ubuntu sysreqs check recognises virtual `Provides:` packages**
+  (#323). On Debian and Ubuntu (such as Ubuntu 24.04 where `libfreetype6-dev`
+  is only a `Provides:` of `libfreetype-dev`), `uvr sync` and `uvr sysdeps`
+  now query `dpkg-query` for installed packages and their `Provides:` fields
+  (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
+  entries, eliminating false missing-package warnings.
 
 ## v0.4.8 (2026-10-22)
 
