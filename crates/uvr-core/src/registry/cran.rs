@@ -311,11 +311,11 @@ impl CranIndex {
         self.packages.values().flat_map(|v| v.iter())
     }
 
-    /// Find the entry for `(name, exact version)`. Compares the normalized
-    /// version (e.g. `1.1-3` → `1.1.3`).
+    /// Find the entry for `(name, exact version)`. Accepts both normalized
+    /// lockfile versions (e.g. `1.18.6-4.1`, #342) and raw R versions
+    /// (e.g. `1.1-3`, `1.18.6.1`, `14.2.2-1`).
     pub fn find_exact(&self, name: &str, version: &str) -> Option<&CranPackageEntry> {
-        let want = normalize_version(version);
-        let parsed = Version::parse(&want).ok()?;
+        let parsed = crate::resolver::parse_locked_version(version).ok()?;
         self.packages
             .get(name)?
             .iter()
@@ -1356,6 +1356,38 @@ Built: R 4.5.0; x86_64-pc-linux-musl; 2025-01-15; unix
         assert!(reg
             .binary_url_for("nonexistent", "0.0.0", &musl_alpine_host(), "4.5")
             .is_none());
+    }
+
+    #[test]
+    fn binary_url_for_matches_four_part_locked_versions() {
+        let pkgs = "Package: data.table
+Version: 1.18.6.1
+Built: R 4.5.0; x86_64-pc-linux-musl; 2025-01-15; unix
+
+Package: RcppArmadillo
+Version: 14.2.2-1
+Built: R 4.5.0; x86_64-pc-linux-musl; 2025-01-15; unix
+
+";
+        let reg = registry_from_packages(pkgs, "https://example.com/src/contrib");
+        // Sync passes the normalized lockfile version (`1.18.6-4.1`, `14.2.2-4.1`).
+        assert_eq!(
+            reg.binary_url_for("data.table", "1.18.6-4.1", &musl_alpine_host(), "4.5"),
+            Some("https://example.com/src/contrib/data.table_1.18.6.1.tar.gz".to_string())
+        );
+        assert_eq!(
+            reg.binary_url_for("RcppArmadillo", "14.2.2-4.1", &musl_alpine_host(), "4.5"),
+            Some("https://example.com/src/contrib/RcppArmadillo_14.2.2-1.tar.gz".to_string())
+        );
+        // Raw R versions still work too.
+        assert_eq!(
+            reg.binary_url_for("data.table", "1.18.6.1", &musl_alpine_host(), "4.5"),
+            Some("https://example.com/src/contrib/data.table_1.18.6.1.tar.gz".to_string())
+        );
+        assert_eq!(
+            reg.binary_url_for("RcppArmadillo", "14.2.2-1", &musl_alpine_host(), "4.5"),
+            Some("https://example.com/src/contrib/RcppArmadillo_14.2.2-1.tar.gz".to_string())
+        );
     }
 
     #[test]
