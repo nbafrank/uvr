@@ -2667,6 +2667,8 @@ echo "AFTER_VENV venv=${VIRTUAL_ENV:-unset}"
     );
 }
 
+// POSIX shells only: on Windows `bash` can be the WSL launcher with no distro.
+#[cfg(unix)]
 #[test]
 fn test_uvr_deactivate_keeps_a_venv_activated_after_uvr() {
     // A venv activated *after* uvr defines its own `deactivate` over uvr's
