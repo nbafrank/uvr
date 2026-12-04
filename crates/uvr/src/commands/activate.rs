@@ -259,11 +259,22 @@ fn emit_posix(project: &str, env: &REnv, prompt: bool) -> String {
         .flat_map(|n| [format!("UVR_OLD_{n}"), format!("UVR_OLD_{n}_SET")])
         .collect();
     out.push_str(&format!("    unset {}\n", bookkeeping.join(" ")));
-    // The alias goes only if this activation created it. A venv's own
-    // `deactivate` must survive us.
+    // The alias goes only if this activation created it AND it is still
+    // ours. A venv activated after uvr defines its own `deactivate` over the
+    // alias, and that one must survive us. bash, zsh and ksh can show the
+    // body (`typeset -f`); dash cannot, so there a changed VIRTUAL_ENV is
+    // the sign that a venv took the name.
     out.push_str(
-        "    if [ -n \"${UVR_OWNS_DEACTIVATE-}\" ]; then unset -f deactivate; fi\n\
-         \x20   unset UVR_OWNS_DEACTIVATE\n\
+        "    if [ -n \"${UVR_OWNS_DEACTIVATE-}\" ]; then\n\
+         \x20       UVR_DEACTIVATE_DEF=$(typeset -f deactivate 2>/dev/null) || UVR_DEACTIVATE_DEF=''\n\
+         \x20       case $UVR_DEACTIVATE_DEF in\n\
+         \x20           *uvr_deactivate*) unset -f deactivate ;;\n\
+         \x20           '') if [ \"${VIRTUAL_ENV-}\" = \"${UVR_VIRTUAL_ENV_AT_ACTIVATE-}\" ]; \
+         then unset -f deactivate; fi ;;\n\
+         \x20       esac\n\
+         \x20       unset UVR_DEACTIVATE_DEF\n\
+         \x20   fi\n\
+         \x20   unset UVR_OWNS_DEACTIVATE UVR_VIRTUAL_ENV_AT_ACTIVATE\n\
          \x20   unset -f uvr_deactivate\n",
     );
     out.push_str("}\n");
@@ -280,6 +291,7 @@ fn emit_posix(project: &str, env: &REnv, prompt: bool) -> String {
          run 'uvr_deactivate' to leave this project.\" >&2\n\
          else\n\
          \x20   UVR_OWNS_DEACTIVATE=1\n\
+         \x20   UVR_VIRTUAL_ENV_AT_ACTIVATE=\"${VIRTUAL_ENV-}\"\n\
          \x20   deactivate() { uvr_deactivate; }\n\
          fi\n",
     );
@@ -345,8 +357,12 @@ fn emit_fish(project: &str, env: &REnv, prompt: bool) -> String {
              \x20       functions -e _uvr_old_fish_prompt\n    end\n",
         );
     }
+    // Drop the alias only while it is still ours: a venv activated after uvr
+    // defines its own `deactivate` over it (see emit_posix).
     out.push_str(
-        "    if test -n \"$UVR_OWNS_DEACTIVATE\"\n        functions -e deactivate\n    end\n\
+        "    if test -n \"$UVR_OWNS_DEACTIVATE\"; \
+         and functions deactivate 2>/dev/null | string match -q '*uvr_deactivate*'\n\
+         \x20       functions -e deactivate\n    end\n\
          \x20   set -e UVR_OWNS_DEACTIVATE\n    functions -e uvr_deactivate\nend\n",
     );
     // Only take the `deactivate` name when it is free — see emit_posix (#303).
@@ -434,7 +450,9 @@ fn emit_powershell(project: &str, env: &REnv, prompt: bool) -> String {
         );
     }
     out.push_str(
-        "    if ($env:UVR_OWNS_DEACTIVATE) \
+        "    if ($env:UVR_OWNS_DEACTIVATE -and \
+         ((Get-Command deactivate -CommandType Function -ErrorAction SilentlyContinue).Definition \
+         -match 'uvr_deactivate')) \
          { Remove-Item Function:\\deactivate -ErrorAction SilentlyContinue }\n\
          \x20   Remove-Item Env:\\UVR_OWNS_DEACTIVATE -ErrorAction SilentlyContinue\n\
          \x20   Remove-Item Function:\\uvr_deactivate -ErrorAction SilentlyContinue\n}\n",
@@ -571,10 +589,11 @@ mod tests {
         let out = emit_posix("demo", &env(), false);
         assert!(out.contains("uvr_deactivate() {"));
         assert!(out.contains("unset -f uvr_deactivate"));
-        // The alias is dropped only when this activation created it (#303).
-        assert!(
-            out.contains(r#"if [ -n "${UVR_OWNS_DEACTIVATE-}" ]; then unset -f deactivate; fi"#)
-        );
+        // The alias is dropped only when this activation created it (#303)
+        // and no venv has defined its own `deactivate` over it since.
+        assert!(out.contains(r#"if [ -n "${UVR_OWNS_DEACTIVATE-}" ]; then"#));
+        assert!(out.contains("*uvr_deactivate*) unset -f deactivate ;;"));
+        assert!(out.contains(r#"UVR_VIRTUAL_ENV_AT_ACTIVATE="${VIRTUAL_ENV-}""#));
         // Restores rather than blindly unsetting.
         assert!(out.contains(r#"if [ -n "${UVR_OLD_PATH_SET-}" ]; then PATH="${UVR_OLD_PATH-}""#));
     }

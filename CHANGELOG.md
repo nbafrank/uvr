@@ -147,6 +147,12 @@ Pure tracking section — fixes and small features land here between tags.
   now query `dpkg-query` for installed packages and their `Provides:` fields
   (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
   entries, eliminating false missing-package warnings.
+- **`uvr_deactivate` keeps a venv's `deactivate`** (v0.4.8 known issue). When
+  a Python venv was activated after uvr, the venv defined its own
+  `deactivate` over uvr's alias, and `uvr_deactivate` then removed it, leaving
+  the venv active with no way to leave it. uvr now removes `deactivate` only
+  while it is still uvr's (bash, zsh, fish and PowerShell check the function;
+  in dash, a changed `VIRTUAL_ENV` shows that a venv took the name).
 
 ## v0.4.8 (2026-10-22)
 
