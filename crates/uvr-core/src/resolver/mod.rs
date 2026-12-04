@@ -611,18 +611,81 @@ pub fn is_base_package(name: &str) -> bool {
 /// (`1.18.2-4.1`), but semver pre-releases have lower precedence than releases,
 /// which breaks constraint matching (e.g. `>=1.13.0` won't match `1.18.2-4.1`).
 /// This function strips the pre-release tag before checking the constraint.
+/// Compare two normalized versions the way R does.
+///
+/// [`normalize_version`] encodes R's 4th and later components as a semver
+/// pre-release (`1.0.8.3` → `1.0.8-4.3`), and semver sorts a pre-release
+/// *below* its release, so plain `Version::cmp` puts 1.0.8.3 before 1.0.8.
+/// R puts it after: `1.0.8 < 1.0.8.3 < 1.0.8.3.1 < 1.0.9`. Here a version
+/// with extra components sorts above the same version without them, and the
+/// extra components compare numerically. R versions are all-numeric, so
+/// every pre-release uvr sees is this encoding.
+pub fn r_version_cmp(a: &Version, b: &Version) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    (a.major, a.minor, a.patch)
+        .cmp(&(b.major, b.minor, b.patch))
+        .then_with(|| match (a.pre.is_empty(), b.pre.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => a.pre.cmp(&b.pre),
+        })
+}
+
+/// Whether `version` satisfies `req`, comparing in R's order ([`r_version_cmp`]).
+///
+/// semver's own `matches` both misorders 4-part versions and refuses
+/// pre-releases outside their own `major.minor.patch`, which would hide
+/// every 4-part release from a range. `==`, `>`, `>=`, `<` and `<=` with a
+/// full version (all R constraints, which [`parse_version_req`] pads) are
+/// evaluated with [`r_version_cmp`]. Caret, tilde and partial comparators
+/// keep semver's bounds on the `major.minor.patch` part (#130), with the
+/// lower bound also enforced in R's order.
 pub fn version_matches_req(version: &Version, req: &VersionReq) -> bool {
-    if req.matches(version) {
-        return true;
+    req.comparators
+        .iter()
+        .all(|c| comparator_matches(c, version))
+}
+
+fn comparator_matches(c: &semver::Comparator, version: &Version) -> bool {
+    use semver::Op;
+    use std::cmp::Ordering;
+    let full = match (c.minor, c.patch) {
+        (Some(minor), Some(patch)) => Some(Version {
+            major: c.major,
+            minor,
+            patch,
+            pre: c.pre.clone(),
+            build: semver::BuildMetadata::EMPTY,
+        }),
+        _ => None,
+    };
+    let ord = full.as_ref().map(|target| r_version_cmp(version, target));
+    match (c.op, ord) {
+        (Op::Exact, Some(o)) => o == Ordering::Equal,
+        (Op::Greater, Some(o)) => o == Ordering::Greater,
+        (Op::GreaterEq, Some(o)) => o != Ordering::Less,
+        (Op::Less, Some(o)) => o == Ordering::Less,
+        (Op::LessEq, Some(o)) => o != Ordering::Greater,
+        _ => {
+            // Caret, tilde, wildcard or a partial version: semver's range on
+            // the release part, so `^1.0.8` admits 1.0.8.3 (#130). Not for a
+            // partial `==`: `== 1.0` must not admit 1.0.0.3.
+            if ord == Some(Ordering::Less) {
+                return false;
+            }
+            let mut release_only = c.clone();
+            release_only.pre = semver::Prerelease::EMPTY;
+            let single = VersionReq {
+                comparators: vec![release_only],
+            };
+            let base = Version::new(version.major, version.minor, version.patch);
+            if c.op == Op::Exact && !version.pre.is_empty() {
+                return single.matches(version);
+            }
+            single.matches(&base)
+        }
     }
-    // Try again without pre-release tag. Not for an exact requirement: R
-    // orders 1.0.8 and 1.0.8.3 as different versions, so `== 1.0.8` (an
-    // override, #195) must not select 1.0.8.3.
-    if !version.pre.is_empty() && req.comparators.iter().all(|c| c.op != semver::Op::Exact) {
-        let stripped = Version::new(version.major, version.minor, version.patch);
-        return req.matches(&stripped);
-    }
-    false
 }
 
 /// Parse a version constraint string into a `semver::VersionReq`.
@@ -651,11 +714,8 @@ pub fn parse_version_req(s: &str) -> Result<VersionReq> {
 /// constraints routinely (RcppArmadillo, Matrix, h2o…); they used to fail
 /// semver parsing and be silently treated as unconstrained (#149 follow-up).
 ///
-/// Known asymmetry, accepted: a bare `1.6.9` (release) satisfies
-/// `>= 1.6.9-4.27` under semver even though R orders `1.6.9 < 1.6.9.27` —
-/// the same release-vs-prerelease inversion `normalize_version` already
-/// accepts for version ordering. Enforcing the major.minor.patch floor with a
-/// narrow sub-patch edge beats dropping the constraint entirely.
+/// [`version_matches_req`] compares in R's order, so `1.6.9` does not
+/// satisfy `>= 1.6.9-4.27` even though semver alone would say it does.
 fn normalize_version_in_req(s: &str) -> String {
     s.split(',')
         .map(|part| {
@@ -684,8 +744,9 @@ fn normalize_version_in_req(s: &str) -> String {
 /// - Pads to three components
 /// - Preserves 4th+ components as semver pre-release (e.g. `"1.0.12.2"` → `"1.0.12-4.2"`,
 ///   `"1.2.3.4.5"` → `"1.2.3-4.4.5"`) so that `1.0.12.1` and `1.0.12.2` are
-///   distinguishable. The `4.` prefix ensures semver ordering is correct:
-///   `1.0.12-4.1 < 1.0.12-4.2`.
+///   distinguishable. Semver sorts these pre-releases *below* `1.0.12`, so
+///   compare with [`r_version_cmp`] / [`version_matches_req`], never with
+///   `Version::cmp` or `VersionReq::matches`.
 ///   Note: `raw_version` is always used for URLs, not this normalized form.
 pub fn normalize_version(v: &str) -> String {
     let v = v.replace('-', ".");
@@ -1626,7 +1687,7 @@ mod tests {
                 return Err(UvrError::PackageNotFound(name.to_string()));
             }
             named.retain(|p| version_matches_req(&p.version, &req));
-            named.sort_by(|a, b| a.version.cmp(&b.version));
+            named.sort_by(|a, b| r_version_cmp(&a.version, &b.version));
             let pick = if lowest { named.first() } else { named.last() };
             pick.map(|p| (*p).clone())
                 .ok_or_else(|| UvrError::NoMatchingVersion {
@@ -1957,6 +2018,59 @@ mod tests {
                 "override helper = \"0.1-0\" ignores uvr.toml's requirement helper (>=0.5)",
             ]
         );
+    }
+
+    #[test]
+    fn r_version_cmp_orders_four_part_versions_like_r() {
+        use std::cmp::Ordering::*;
+        let v = |s: &str| Version::parse(&normalize_version(s)).unwrap();
+        let ordered = [
+            "1.0.7",
+            "1.0.8",
+            "1.0.8.2",
+            "1.0.8.3",
+            "1.0.8.3.1",
+            "1.0.8.10",
+            "1.0.9",
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(
+                r_version_cmp(&v(pair[0]), &v(pair[1])),
+                Less,
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert_eq!(r_version_cmp(&v(pair[1]), &v(pair[0])), Greater);
+        }
+        assert_eq!(r_version_cmp(&v("1.0.8.3"), &v("1.0.8.3")), Equal);
+    }
+
+    #[test]
+    fn ranges_compare_four_part_versions_like_r() {
+        let v = |s: &str| Version::parse(&normalize_version(s)).unwrap();
+        let m =
+            |ver: &str, req: &str| version_matches_req(&v(ver), &parse_version_req(req).unwrap());
+        // 1.0.8 < 1.0.8.3 < 1.0.9 at every comparator.
+        assert!(m("1.0.8.3", ">1.0.8"));
+        assert!(m("1.0.8.3", ">=1.0.8"));
+        assert!(!m("1.0.8.3", "<=1.0.8"));
+        assert!(!m("1.0.8.3", "<1.0.8"));
+        assert!(m("1.0.8.3", "<1.0.9"));
+        assert!(m("1.0.8.3", "<=1.0.8.3"));
+        assert!(!m("1.0.8.3", "<1.0.8.3"));
+        // A four-part floor is enforced in full (was the accepted asymmetry
+        // in `normalize_version_in_req`).
+        assert!(!m("1.6.9", ">=1.6.9.27"));
+        assert!(!m("1.6.9.20", ">=1.6.9.27"));
+        assert!(m("1.6.9.30", ">=1.6.9.27"));
+        assert!(m("1.7.0", ">=1.6.9.27"));
+        // Combined ranges, `*`, and caret/tilde keep working (#130).
+        assert!(m("1.0.8.3", ">=1.0.0, <2.0.0"));
+        assert!(m("1.0.8.3", "*"));
+        assert!(m("1.0.8.3", "^1.0.8"));
+        assert!(m("1.0.8.3", "~1.0"));
+        assert!(!m("1.0.8", "^1.0.8.3"));
     }
 
     #[test]

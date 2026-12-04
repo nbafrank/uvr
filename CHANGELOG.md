@@ -147,6 +147,15 @@ Pure tracking section — fixes and small features land here between tags.
   now query `dpkg-query` for installed packages and their `Provides:` fields
   (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
   entries, eliminating false missing-package warnings.
+- **Four-part versions sort in R's order** (v0.4.8 known issue). uvr stores
+  `1.0.8.3` as `1.0.8-4.3`, and semver puts that below `1.0.8`. Once old CRAN
+  releases were loaded (lowest resolution, overrides, upper bounds), both were
+  candidates, so `Rcpp >= 1.1.0` under `--resolution lowest-direct` locked
+  1.1.0.8 instead of 1.1.0, and `> 1.1.0` skipped 1.1.0.8 and 1.1.1 and locked
+  1.1.1-1.1. Loading history also dropped a `1.0.8` that sat below a current
+  `1.0.8.3`. Versions now sort and match as R orders them
+  (`1.0.8 < 1.0.8.3 < 1.0.9`), and a four-part floor such as `>= 1.6.9.27` no
+  longer admits 1.6.9.
 
 ## v0.4.8 (2026-10-22)
 

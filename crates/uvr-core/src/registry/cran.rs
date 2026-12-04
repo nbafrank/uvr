@@ -295,7 +295,8 @@ impl CranIndex {
     fn insert(&mut self, entry: CranPackageEntry) {
         let vec = self.packages.entry(entry.name.clone()).or_default();
         vec.push(entry);
-        vec.sort_by(|a, b| b.version.cmp(&a.version));
+        // R's order, not semver's: 1.0.8.3 is newer than 1.0.8.
+        vec.sort_by(|a, b| crate::resolver::r_version_cmp(&b.version, &a.version));
     }
 
     pub fn len(&self) -> usize {
@@ -766,7 +767,10 @@ impl CranRegistry {
     fn merge_history(&mut self, name: &str, entries: Vec<CranPackageEntry>) {
         if let Some(current) = self.index.newest(name).map(|e| e.version.clone()) {
             for entry in entries {
-                if entry.name == name && entry.version < current {
+                if entry.name == name
+                    && crate::resolver::r_version_cmp(&entry.version, &current)
+                        == std::cmp::Ordering::Less
+                {
                     self.index.insert(entry);
                 }
             }
@@ -1752,6 +1756,40 @@ Imports: Biobase
             "https://cran.example/src/contrib/glue_1.8.0.tar.gz"
         );
         assert_eq!(info.checksum.as_deref(), Some("md5:new"));
+    }
+
+    #[test]
+    fn four_part_versions_sort_after_their_three_part_base() {
+        // R orders 1.0.8 < 1.0.8.3 < 1.0.9, but uvr encodes 1.0.8.3 as the
+        // semver pre-release 1.0.8-4.3, which semver puts below 1.0.8. With
+        // the history loaded both are candidates, so the order matters.
+        let mut reg = cran_registry("Package: Rcpp\nVersion: 1.0.8.3\n\n");
+        reg.merge_history(
+            "Rcpp",
+            history(
+                "Package: Rcpp\nVersion: 1.0.7\n\n\
+                 Package: Rcpp\nVersion: 1.0.8\n\n\
+                 Package: Rcpp\nVersion: 1.0.8.2\n\n",
+            ),
+        );
+        // 1.0.8 is older than the current 1.0.8.3, so it is merged.
+        let versions: Vec<String> = reg
+            .index
+            .packages
+            .get("Rcpp")
+            .unwrap()
+            .iter()
+            .map(|e| e.raw_version.clone())
+            .collect();
+        assert_eq!(versions, ["1.0.8.3", "1.0.8.2", "1.0.8", "1.0.7"]);
+
+        let best = |c: Option<&str>| reg.resolve_package("Rcpp", c).unwrap().raw_version;
+        let low = |c: Option<&str>| reg.resolve_package_lowest("Rcpp", c).unwrap().raw_version;
+        assert_eq!(best(None).as_deref(), Some("1.0.8.3"));
+        assert_eq!(low(Some(">=1.0.8")).as_deref(), Some("1.0.8"));
+        assert_eq!(low(Some(">1.0.8")).as_deref(), Some("1.0.8.2"));
+        assert_eq!(best(Some("<=1.0.8")).as_deref(), Some("1.0.8"));
+        assert_eq!(best(Some("<1.0.8.3")).as_deref(), Some("1.0.8.2"));
     }
 
     #[test]
