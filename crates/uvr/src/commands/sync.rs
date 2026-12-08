@@ -1415,7 +1415,7 @@ async fn install_from_lockfile_with_r(
 
 /// A sysreqs query for a locked package with the given `SystemRequirements`.
 #[cfg(target_os = "linux")]
-fn sysreq_query(
+pub(super) fn sysreq_query(
     pkg: &LockedPackage,
     system_requirements: Option<String>,
 ) -> uvr_core::sysreqs::PackageSysReqQuery {
@@ -1441,7 +1441,7 @@ pub(super) fn project_sysreq_query(
     project: &Project,
 ) -> Option<uvr_core::sysreqs::PackageSysReqQuery> {
     let reqs = project.manifest.system_requirements()?;
-    let name = match project.manifest.project.name.as_str() {
+    let name = match project.manifest.project.name.trim() {
         "" => "project",
         name => name,
     };

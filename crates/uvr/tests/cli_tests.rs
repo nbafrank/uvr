@@ -3899,7 +3899,9 @@ fn test_sysdeps_reports_the_project_system_requirements() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!text.contains("No packages in uvr.lock"), "{text}");
-    if cfg!(target_os = "linux") {
+    // Skipped where /etc/os-release has no VERSION_ID, such as Arch.
+    #[cfg(target_os = "linux")]
+    if uvr_core::sysreqs::detect_linux_distro().is_some() {
         // Listed by project name, or flagged as unmatched on a distribution
         // the vendored rules do not cover.
         assert!(

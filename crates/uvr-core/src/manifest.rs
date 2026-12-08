@@ -657,6 +657,10 @@ impl Manifest {
                 "description",
                 previous.project.description != self.project.description,
             ),
+            (
+                "system_requirements",
+                previous.project.system_requirements != self.project.system_requirements,
+            ),
         ] {
             if changed {
                 copy_document_key(&mut doc, &desired, "project", key);
@@ -2781,12 +2785,20 @@ tpkg = { url = "https://example.org/tpkg_1.2.0.tar.gz" }
         // System requirements do not take part in resolution either.
         manifest.project.system_requirements = Some("hdf5".into());
         assert_eq!(manifest.lock_fingerprint().unwrap(), fingerprint);
-        manifest.project.system_requirements = None;
         manifest.write(&path).unwrap();
-        assert!(Manifest::from_file(&path).unwrap().project.bare);
+        let reread = Manifest::from_file(&path).unwrap();
+        assert!(reread.project.bare);
+        assert_eq!(reread.project.system_requirements.as_deref(), Some("hdf5"));
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("bare = true # setup mode"));
         assert!(written.contains("# project note"));
         assert!(written.contains("[tool.example]\nkeep = true"));
+
+        // Clearing it persists too.
+        manifest.project.system_requirements = None;
+        manifest.write(&path).unwrap();
+        let reread = Manifest::from_file(&path).unwrap();
+        assert_eq!(reread.project.system_requirements, None);
+        assert!(reread.project.bare);
     }
 }

@@ -83,11 +83,7 @@ async fn report(
     let queries: Vec<sysreqs::PackageSysReqQuery> = lockfile
         .packages
         .iter()
-        .map(|p| sysreqs::PackageSysReqQuery {
-            name: p.name.clone(),
-            system_requirements: p.system_requirements.clone(),
-            bioc: matches!(p.source, uvr_core::lockfile::PackageSource::Bioconductor),
-        })
+        .map(|p| super::sync::sysreq_query(p, p.system_requirements.clone()))
         // The project's own `[project] system_requirements`.
         .chain(super::sync::project_sysreq_query(project))
         .collect();
