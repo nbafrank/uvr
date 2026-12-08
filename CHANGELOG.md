@@ -7,6 +7,15 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`uvr sync --install-system-deps` also covers packages already in the
+  library.** The check looked only at packages being installed, so a library
+  shared between containers (or restored from a cache) kept its R packages
+  while a fresh container lacked the system libraries they load, and e.g.
+  units failed without libudunits2. With the flag (or
+  `UVR_INSTALL_SYSREQS=1`), locked packages already installed and package
+  cache hits are checked too, reading `SystemRequirements` from their
+  installed DESCRIPTION, and only the missing libraries are installed.
+  Without the flag nothing changes.
 - **Binary installs keep the execute bit on files that ship it** (#323).
   Extraction created every file with the default mode, so processx's
   `bin/px`, `bin/sock` and `bin/supervisor` landed `-rw-r--r--` and callr,

@@ -888,7 +888,9 @@ the commands itself, showing each one and where it came from before
 anything executes as root. Requirements are resolved from the
 [r-system-requirements](https://github.com/rstudio/r-system-requirements)
 rules vendored into uvr, cross-checked against Posit's sysreqs API when
-reachable.
+reachable. With the flag, packages already in the library are checked too,
+so a fresh container that mounts an existing library gets the system
+libraries those packages load.
 
 ---
 

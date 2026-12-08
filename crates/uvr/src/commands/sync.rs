@@ -694,10 +694,22 @@ async fn install_from_lockfile_with_r(
 
     let all_ordered = topological_install_order(&lockfile.packages)
         .context("Failed to determine install order")?;
-    let to_install: Vec<&LockedPackage> = all_ordered
+    let (installed, to_install): (Vec<&LockedPackage>, Vec<&LockedPackage>) = all_ordered
         .into_iter()
-        .filter(|p| !is_installed(p, &library))
-        .collect();
+        .partition(|p| is_installed(p, &library));
+
+    // With `--install-system-deps`, locked packages already in the library
+    // get their system dependencies checked too. A library volume shared
+    // between containers carries the R packages but not the system
+    // libraries they load, so skipping them leaves e.g. units without
+    // libudunits2 in a fresh container. Off without the flag: reporting
+    // missing libraries for packages nobody is installing would be noise.
+    #[cfg(target_os = "linux")]
+    let check_present = sysreqs_install_enabled();
+    #[cfg(target_os = "linux")]
+    let mut present: Vec<&LockedPackage> = if check_present { installed } else { Vec::new() };
+    #[cfg(not(target_os = "linux"))]
+    let _ = installed;
 
     // Install the uvr R companion package if not already present.
     // Skip the (expensive) R version check when all packages are up to date
@@ -713,6 +725,17 @@ async fn install_from_lockfile_with_r(
     }
 
     if to_install.is_empty() {
+        #[cfg(target_os = "linux")]
+        if !present.is_empty() {
+            let client = crate::commands::util::build_client()?;
+            let r_bin_dir = r_info.as_ref().and_then(|(bin, _)| bin.parent());
+            check_system_requirements(
+                &client,
+                &present_sysreq_queries(&present, &library),
+                r_bin_dir,
+            )
+            .await?;
+        }
         if do_prune {
             prune_unused_packages(&library, lockfile, prune_all);
         }
@@ -889,6 +912,12 @@ async fn install_from_lockfile_with_r(
         for pkg in &cache_hits {
             ui::bullet_dim(format!("{} {} — cached", pkg.name, pkg.version));
         }
+    }
+
+    // A cache hit is in the library now, as present as an installed package.
+    #[cfg(target_os = "linux")]
+    if check_present {
+        present.extend(cache_hits.iter().copied());
     }
 
     // ── Phase 2: download + install remaining packages ────────────────
@@ -1234,8 +1263,13 @@ async fn install_from_lockfile_with_r(
         // index-level lookup wouldn't be.
         #[cfg(target_os = "linux")]
         {
+            // `present` covers locked packages already in the library and
+            // cache hits; it is empty unless the install flag is set. A
+            // cache hit has no tarball in this run, so its query comes from
+            // the installed DESCRIPTION there instead of from `to_install`.
             let queries: Vec<uvr_core::sysreqs::PackageSysReqQuery> = to_install
                 .iter()
+                .filter(|p| !(check_present && cache_hits.iter().any(|h| h.name == p.name)))
                 .map(|p| {
                     sysreq_query(
                         p,
@@ -1244,6 +1278,7 @@ async fn install_from_lockfile_with_r(
                             .or_else(|| tarball_sysreqs(&p.name, &plans, &results)),
                     )
                 })
+                .chain(present_sysreq_queries(&present, &library))
                 .collect();
             check_system_requirements(&client, &queries, r_binary.parent()).await?;
         }
@@ -1359,6 +1394,17 @@ async fn install_from_lockfile_with_r(
             }
         }
         pb.finish_and_clear();
+    } else {
+        // Every package came from the cache, so the check above never ran.
+        #[cfg(target_os = "linux")]
+        if !present.is_empty() {
+            check_system_requirements(
+                &client,
+                &present_sysreq_queries(&present, &library),
+                r_binary.parent(),
+            )
+            .await?;
+        }
     }
 
     // Final summary: "✓ Ready — N packages in 1.8s" + cache hit rate subtitle.
@@ -1413,6 +1459,28 @@ fn sysreq_query(
                 | uvr_core::lockfile::PackageSource::Local { .. }
         ),
     }
+}
+
+/// Sysreqs queries for packages already in `library`.
+///
+/// The lockfile's `SystemRequirements` is `None` for CRAN packages (see
+/// `tarball_sysreqs`), so the installed DESCRIPTION fills it in. Without it
+/// the vendored rules have nothing to match on distributions Posit's API
+/// does not serve, such as Alpine.
+#[cfg(target_os = "linux")]
+fn present_sysreq_queries(
+    pkgs: &[&LockedPackage],
+    library: &std::path::Path,
+) -> Vec<uvr_core::sysreqs::PackageSysReqQuery> {
+    pkgs.iter()
+        .map(|p| {
+            let declared = p
+                .system_requirements
+                .clone()
+                .or_else(|| installed_system_requirements(&p.name, library));
+            sysreq_query(p, declared)
+        })
+        .collect()
 }
 
 /// Check `queries` for missing system dependencies, then report them or, with
@@ -2011,6 +2079,16 @@ fn installed_version(name: &str, library: &std::path::Path) -> Option<String> {
     let content = std::fs::read_to_string(&desc_path).ok()?;
     let fields = uvr_core::dcf::parse_dcf_fields(&content);
     fields.get("Version").map(|v| v.trim().to_string())
+}
+
+/// Read `SystemRequirements` from a package's installed DESCRIPTION.
+#[cfg(target_os = "linux")]
+fn installed_system_requirements(name: &str, library: &std::path::Path) -> Option<String> {
+    // Lossy: a Latin-1 DESCRIPTION must not hide the field.
+    let raw = std::fs::read(library.join(name).join("DESCRIPTION")).ok()?;
+    uvr_core::dcf::parse_dcf_fields(&String::from_utf8_lossy(&raw))
+        .remove("SystemRequirements")
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Frozen sync checks the recorded resolution inputs without consulting live
@@ -3732,6 +3810,44 @@ mod tests {
             format!("Package: {name}\nVersion: {version}\n"),
         )
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn present_packages_take_system_requirements_from_the_installed_description() {
+        let tmp = tempfile::tempdir().unwrap();
+        let units = tmp.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        // Wrapped across lines like terra's, and Latin-1 elsewhere.
+        std::fs::write(
+            units.join("DESCRIPTION"),
+            b"Package: units\nVersion: 1.0-1\nAuthor: Ren\xe9\nSystemRequirements: udunits-2,\n    libxml2\n",
+        )
+        .unwrap();
+        fake_installed_pkg(tmp.path(), "cli", "3.6.5");
+
+        let units_pkg = locked_pkg("units", "1.0-1", "");
+        let cli_pkg = locked_pkg("cli", "3.6.5", "");
+        let mut declared = locked_pkg("xml2", "1.4.0", "");
+        declared.system_requirements = Some("libxml2".into());
+        let mut bioc = locked_pkg("Rhtslib", "3.4.0", "");
+        bioc.source = PackageSource::Bioconductor;
+
+        let queries = present_sysreq_queries(&[&units_pkg, &cli_pkg, &declared, &bioc], tmp.path());
+        let by_name = |n: &str| queries.iter().find(|q| q.name == n).unwrap();
+
+        let units_req = by_name("units").system_requirements.as_deref().unwrap();
+        assert!(units_req.contains("udunits-2") && units_req.contains("libxml2"));
+        assert!(!by_name("units").bioc);
+        // No SystemRequirements field at all.
+        assert_eq!(by_name("cli").system_requirements, None);
+        // The lockfile value wins; xml2 is not even in the library.
+        assert_eq!(
+            by_name("xml2").system_requirements.as_deref(),
+            Some("libxml2")
+        );
+        assert!(by_name("Rhtslib").bioc);
+        assert_eq!(by_name("Rhtslib").system_requirements, None);
     }
 
     fn lockfile_with(names: &[&str]) -> Lockfile {
