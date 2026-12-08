@@ -129,6 +129,16 @@ pub struct ProjectMeta {
     /// skipped, and the library is reachable through `uvr run`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bare: bool,
+
+    /// The project's own system requirements, in the free-text format of a
+    /// DESCRIPTION `SystemRequirements` field (e.g. `"GDAL (>= 2.2.3), PROJ"`).
+    /// `uvr sync` and `uvr sysdeps` match it against the vendored
+    /// r-system-requirements rules alongside the locked packages, so a
+    /// package being developed or built gets its configure-time libraries.
+    /// Imported from DESCRIPTION by `uvr init`, and read from it directly in
+    /// a project without `uvr.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_requirements: Option<String>,
 }
 
 /// Either a bare version string (`">=3.0.0"`, `"*"`) or a detailed table.
@@ -413,6 +423,7 @@ impl Manifest {
         inputs.project.name.clear();
         inputs.project.description = None;
         inputs.project.bare = false;
+        inputs.project.system_requirements = None;
         inputs.activate = None;
         let canonical = toml::to_string(&inputs).map_err(UvrError::TomlSer)?;
         Ok(format!(
@@ -429,6 +440,7 @@ impl Manifest {
                 bioc_version: None,
                 description: None,
                 bare: false,
+                system_requirements: None,
             },
             dependencies: BTreeMap::new(),
             dev_dependencies: BTreeMap::new(),
@@ -446,6 +458,14 @@ impl Manifest {
             .as_ref()
             .and_then(|r| r.strategy)
             .unwrap_or_default()
+    }
+
+    /// The `[project] system_requirements` text, if set and non-blank.
+    pub fn system_requirements(&self) -> Option<&str> {
+        self.project
+            .system_requirements
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     }
 
     /// The `[resolution] exclude-newer` date, if set.
@@ -576,6 +596,10 @@ impl Manifest {
                 bioc_version: None,
                 description: fields.get("Title").cloned(),
                 bare: false,
+                system_requirements: fields
+                    .get("SystemRequirements")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned(),
             },
             dependencies,
             dev_dependencies,
@@ -1456,6 +1480,41 @@ Suggests:
             m.project.description.as_deref(),
             Some("My Analysis Project")
         );
+    }
+
+    #[test]
+    fn description_system_requirements_become_project_system_requirements() {
+        let m = Manifest::from_description_str(
+            "Package: terra\nSystemRequirements: C++17, GDAL (>= 2.2.3),\n    PROJ (>= 4.9.3), sqlite3\n",
+        )
+        .unwrap();
+        let reqs = m.system_requirements().unwrap();
+        assert!(reqs.starts_with("C++17, GDAL (>= 2.2.3),"), "{reqs}");
+        assert!(reqs.ends_with("PROJ (>= 4.9.3), sqlite3"), "{reqs}");
+
+        // Survives the trip into the uvr.toml that `uvr init` writes.
+        let reparsed: Manifest = m.to_toml_string().unwrap().parse().unwrap();
+        assert_eq!(reparsed.system_requirements(), Some(reqs));
+
+        let m = Manifest::from_description_str(DESCRIPTION_SAMPLE).unwrap();
+        assert_eq!(m.project.system_requirements, None);
+    }
+
+    #[test]
+    fn project_system_requirements_parse_and_blank_means_none() {
+        let m: Manifest = "[project]\nname = \"t\"\nsystem_requirements = \"hdf5\"\n"
+            .parse()
+            .unwrap();
+        assert_eq!(m.system_requirements(), Some("hdf5"));
+
+        let m: Manifest = "[project]\nname = \"t\"\nsystem_requirements = \"  \"\n"
+            .parse()
+            .unwrap();
+        assert_eq!(m.system_requirements(), None);
+
+        // Omitted when unset, so existing manifests round-trip unchanged.
+        let m = Manifest::new("t", None);
+        assert!(!m.to_toml_string().unwrap().contains("system_requirements"));
     }
 
     #[test]
@@ -2719,6 +2778,10 @@ tpkg = { url = "https://example.org/tpkg_1.2.0.tar.gz" }
         let fingerprint = manifest.lock_fingerprint().unwrap();
         manifest.project.bare = true;
         assert_eq!(manifest.lock_fingerprint().unwrap(), fingerprint);
+        // System requirements do not take part in resolution either.
+        manifest.project.system_requirements = Some("hdf5".into());
+        assert_eq!(manifest.lock_fingerprint().unwrap(), fingerprint);
+        manifest.project.system_requirements = None;
         manifest.write(&path).unwrap();
         assert!(Manifest::from_file(&path).unwrap().project.bare);
         let written = std::fs::read_to_string(&path).unwrap();

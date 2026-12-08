@@ -3875,6 +3875,41 @@ fn test_sysdeps_without_a_lockfile_says_to_run_lock() {
 }
 
 #[test]
+fn test_sysdeps_reports_the_project_system_requirements() {
+    // An empty lock used to end the command early; the project's own
+    // `system_requirements` must still be matched. The project query takes
+    // the vendored-rules route, so this needs no network.
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"sdproj\"\nsystem_requirements = \"libxml2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("uvr.lock"), "[r]\nversion = \"4.5.1\"\n").unwrap();
+    let out = uvr_cmd()
+        .args(["sysdeps", "--all"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("No packages in uvr.lock"), "{text}");
+    if cfg!(target_os = "linux") {
+        // Listed by project name, or flagged as unmatched on a distribution
+        // the vendored rules do not cover.
+        assert!(
+            text.contains("sdproj") || text.contains("no vendored rule matched"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn test_sysdeps_outside_a_project_fails() {
     let dir = TempDir::new().unwrap();
     uvr_cmd()

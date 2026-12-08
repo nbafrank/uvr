@@ -42,16 +42,20 @@ pub async fn run(all: bool) -> Result<()> {
             )
         })?;
 
-    if lockfile.packages.is_empty() {
+    if lockfile.packages.is_empty() && project.manifest.system_requirements().is_none() {
         ui::success("No packages in uvr.lock — no system dependencies.");
         return Ok(());
     }
 
-    report(&lockfile, all).await
+    report(&project, &lockfile, all).await
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn report(_lockfile: &uvr_core::lockfile::Lockfile, _all: bool) -> Result<()> {
+async fn report(
+    _project: &Project,
+    _lockfile: &uvr_core::lockfile::Lockfile,
+    _all: bool,
+) -> Result<()> {
     // Not an error: there is genuinely nothing to check. macOS resolves
     // system libraries through brew, which is outside uvr's scope, and
     // Windows source builds are an Rtools story. Exiting 0 keeps the
@@ -61,7 +65,11 @@ async fn report(_lockfile: &uvr_core::lockfile::Lockfile, _all: bool) -> Result<
 }
 
 #[cfg(target_os = "linux")]
-async fn report(lockfile: &uvr_core::lockfile::Lockfile, all: bool) -> Result<()> {
+async fn report(
+    project: &Project,
+    lockfile: &uvr_core::lockfile::Lockfile,
+    all: bool,
+) -> Result<()> {
     use std::collections::BTreeSet;
     use uvr_core::sysreqs;
 
@@ -80,6 +88,8 @@ async fn report(lockfile: &uvr_core::lockfile::Lockfile, all: bool) -> Result<()
             system_requirements: p.system_requirements.clone(),
             bioc: matches!(p.source, uvr_core::lockfile::PackageSource::Bioconductor),
         })
+        // The project's own `[project] system_requirements`.
+        .chain(super::sync::project_sysreq_query(project))
         .collect();
 
     let client = crate::commands::util::build_client()?;

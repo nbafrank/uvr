@@ -7,6 +7,16 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`[project] system_requirements` declares the project's own system
+  libraries.** A package checkout synced to build or develop it got its
+  dependencies' system libraries but never its own, so e.g. terra failed at
+  configure without GDAL. The key takes the free-text format of a
+  DESCRIPTION `SystemRequirements` field and is matched against the vendored
+  rules by `uvr sync` and `uvr sysdeps`; with `--install-system-deps`, sync
+  installs what is missing even when every package is already installed.
+  `uvr init` imports it from DESCRIPTION, and a project without `uvr.toml`
+  reads it from DESCRIPTION directly. It does not affect resolution, so a
+  frozen lock stays valid when it changes.
 - **Binary installs keep the execute bit on files that ship it** (#323).
   Extraction created every file with the default mode, so processx's
   `bin/px`, `bin/sock` and `bin/supervisor` landed `-rw-r--r--` and callr,
