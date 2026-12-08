@@ -1266,10 +1266,15 @@ async fn install_from_lockfile_with_r(
             // `present` covers locked packages already in the library and
             // cache hits; it is empty unless the install flag is set. A
             // cache hit has no tarball in this run, so its query comes from
-            // the installed DESCRIPTION there instead of from `to_install`.
-            let queries: Vec<uvr_core::sysreqs::PackageSysReqQuery> = to_install
+            // the installed DESCRIPTION there, leaving `cache_misses` (the
+            // rest of `to_install`) to query here.
+            let pending: &[&LockedPackage] = if check_present {
+                &cache_misses
+            } else {
+                &to_install
+            };
+            let queries: Vec<uvr_core::sysreqs::PackageSysReqQuery> = pending
                 .iter()
-                .filter(|p| !(check_present && cache_hits.iter().any(|h| h.name == p.name)))
                 .map(|p| {
                     sysreq_query(
                         p,
@@ -1477,6 +1482,7 @@ fn present_sysreq_queries(
             let declared = p
                 .system_requirements
                 .clone()
+                .filter(|s| !s.trim().is_empty())
                 .or_else(|| installed_system_requirements(&p.name, library));
             sysreq_query(p, declared)
         })
@@ -2056,8 +2062,7 @@ fn is_installed(pkg: &LockedPackage, library: &std::path::Path) -> bool {
     if !nested_source::provenance_matches(&library.join(&pkg.name), nested.as_ref()) {
         return false;
     }
-    let desc_path = library.join(&pkg.name).join("DESCRIPTION");
-    let Ok(content) = std::fs::read_to_string(&desc_path) else {
+    let Some(content) = read_installed_description(&pkg.name, library) else {
         return false;
     };
     let fields = uvr_core::dcf::parse_dcf_fields(&content);
@@ -2075,18 +2080,22 @@ fn version_matches(installed: &str, pkg: &LockedPackage) -> bool {
 
 /// Read the installed version of a package from its DESCRIPTION, or None if not installed.
 fn installed_version(name: &str, library: &std::path::Path) -> Option<String> {
-    let desc_path = library.join(name).join("DESCRIPTION");
-    let content = std::fs::read_to_string(&desc_path).ok()?;
+    let content = read_installed_description(name, library)?;
     let fields = uvr_core::dcf::parse_dcf_fields(&content);
     fields.get("Version").map(|v| v.trim().to_string())
+}
+
+/// Read a package's installed DESCRIPTION. Lossy, so a Latin-1 file still
+/// yields its ASCII fields instead of counting as not installed.
+fn read_installed_description(name: &str, library: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(library.join(name).join("DESCRIPTION")).ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Read `SystemRequirements` from a package's installed DESCRIPTION.
 #[cfg(target_os = "linux")]
 fn installed_system_requirements(name: &str, library: &std::path::Path) -> Option<String> {
-    // Lossy: a Latin-1 DESCRIPTION must not hide the field.
-    let raw = std::fs::read(library.join(name).join("DESCRIPTION")).ok()?;
-    uvr_core::dcf::parse_dcf_fields(&String::from_utf8_lossy(&raw))
+    uvr_core::dcf::parse_dcf_fields(&read_installed_description(name, library)?)
         .remove("SystemRequirements")
         .filter(|s| !s.trim().is_empty())
 }
@@ -3826,7 +3835,9 @@ mod tests {
         .unwrap();
         fake_installed_pkg(tmp.path(), "cli", "3.6.5");
 
-        let units_pkg = locked_pkg("units", "1.0-1", "");
+        // A blank lockfile value falls back to the DESCRIPTION.
+        let mut units_pkg = locked_pkg("units", "1.0-1", "");
+        units_pkg.system_requirements = Some("  ".into());
         let cli_pkg = locked_pkg("cli", "3.6.5", "");
         let mut declared = locked_pkg("xml2", "1.4.0", "");
         declared.system_requirements = Some("libxml2".into());
@@ -3839,6 +3850,11 @@ mod tests {
         let units_req = by_name("units").system_requirements.as_deref().unwrap();
         assert!(units_req.contains("udunits-2") && units_req.contains("libxml2"));
         assert!(!by_name("units").bioc);
+        // The Latin-1 byte does not hide the installed version either.
+        assert_eq!(
+            installed_version("units", tmp.path()).as_deref(),
+            Some("1.0-1")
+        );
         // No SystemRequirements field at all.
         assert_eq!(by_name("cli").system_requirements, None);
         // The lockfile value wins; xml2 is not even in the library.
