@@ -3314,7 +3314,9 @@ fn test_ctrl_c_during_uvr_run_is_left_to_r() {
              case \"$1\" in --vanilla) echo 3.0.2; exit 0;; esac\n\
              trap 'sleep 0.3; echo R-HANDLED-INT; exit 0' INT\n\
              touch '{}'\n\
-             while :; do sleep 0.05; done\n",
+             i=0\n\
+             while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n\
+             exit 2\n",
             ready.display()
         ),
     )
@@ -3323,7 +3325,7 @@ fn test_ctrl_c_during_uvr_run_is_left_to_r() {
     let cache = TempDir::new().unwrap();
     let dir = script_dir("# /// script\n# r = \"~3.0\"\n# dependencies = []\n# ///\n");
 
-    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("uvr"))
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("uvr"))
         .args(["run", "script.R"])
         .current_dir(dir.path())
         .env("UVR_R_INSTALL_DIR", installs.path())
@@ -3340,6 +3342,10 @@ fn test_ctrl_c_during_uvr_run_is_left_to_r() {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
         assert!(Instant::now() < deadline, "fake R never started");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "uvr exited before fake R started"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     unsafe {

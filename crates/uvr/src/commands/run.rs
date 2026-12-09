@@ -470,6 +470,15 @@ impl std::error::Error for ScriptExitError {}
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn exit_code_maps_a_signal_death_to_128_plus_the_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        assert_eq!(exit_code(&ExitStatus::from_raw(libc::SIGINT)), 130);
+        assert_eq!(exit_code(&ExitStatus::from_raw(7 << 8)), 7);
+    }
+
     /// The key `ensure_with_env` computes for `deps`.
     fn spec_key(deps: &[(&str, DependencySpec)], r: &str) -> String {
         let deps: Vec<_> = deps

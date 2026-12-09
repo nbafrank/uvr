@@ -36,16 +36,29 @@ async fn run() -> Result<()> {
     // While `uvr run` waits on R, Ctrl+C is R's (#327): the terminal already
     // sent it to R, which interrupts the computation (or ends a script), so
     // uvr keeps waiting instead of exiting and orphaning R on the terminal.
-    tokio::spawn(async {
-        while tokio::signal::ctrl_c().await.is_ok() {
-            if uvr_core::signal::child_owns_interrupts() {
-                continue;
+    //
+    // The listener is created here, before the task is spawned, and kept for
+    // the life of the process. `tokio::signal::ctrl_c()` builds a temporary
+    // listener on every call; between two calls nothing is subscribed, and on
+    // Windows tokio then reports the event as unhandled, so the default
+    // console handler kills uvr while R still runs.
+    #[cfg(unix)]
+    let ctrl_c = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    #[cfg(windows)]
+    let ctrl_c = tokio::signal::windows::ctrl_c();
+    #[cfg(any(unix, windows))]
+    if let Ok(mut sig) = ctrl_c {
+        tokio::spawn(async move {
+            while sig.recv().await.is_some() {
+                if uvr_core::signal::child_owns_interrupts() {
+                    continue;
+                }
+                uvr_core::signal::kill_and_cleanup_all();
+                // 128 + SIGINT(2) = 130, the shell convention for Ctrl+C exit.
+                std::process::exit(130);
             }
-            uvr_core::signal::kill_and_cleanup_all();
-            // 128 + SIGINT(2) = 130, the shell convention for Ctrl+C exit.
-            std::process::exit(130);
-        }
-    });
+        });
+    }
 
     let cli = Cli::parse();
 
