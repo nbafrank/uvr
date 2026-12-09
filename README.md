@@ -90,7 +90,7 @@ See the [project layout](docs/guide.md#project-layout) and the [`uvr.toml` refer
 
 ### Scripts
 
-uvr runs single-file scripts that declare their dependencies inline:
+uvr runs single-file scripts that declare their dependencies inline. Given an `analysis.R` that calls `cat(praise::praise(), "\n")`:
 
 ```console
 $ uvr add jsonlite praise --script analysis.R
@@ -144,15 +144,15 @@ Bug reports, feature requests and pull requests are welcome on the [issue tracke
 
 ## FAQ
 
-#### How does uvr compare to renv, pak, rv and rig?
+### How does uvr compare to renv, pak, rv and rig?
 
 uvr combines what those tools do separately (lockfiles, fast binary installs, R version management) in one tool with one config file. See the [rationale and feature matrix](docs/guide.md#rationale).
 
-#### What platforms does uvr support?
+### What platforms does uvr support?
 
 macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64, glibc 2.34+ or musl) and Windows x86-64. See [platform support](docs/guide.md#platform-support).
 
-#### Does uvr need admin rights?
+### Does uvr need admin rights?
 
 No. uvr installs to your home directory, and R versions go to `~/.uvr/r-versions/` from relocatable builds.
 

@@ -2,36 +2,35 @@
 
 The complete reference for uvr. For an overview, see the [README](../README.md).
 
-- [uvr guide](#uvr-guide)
-  - [Rationale](#rationale)
-    - [Feature matrix](#feature-matrix)
-  - [Benchmarks](#benchmarks)
-  - [Installation](#installation)
-    - [Quick install (recommended)](#quick-install-recommended)
-    - [Manual download](#manual-download)
-    - [From R](#from-r)
-    - [Arch Linux (AUR)](#arch-linux-aur)
-    - [From source (requires Rust)](#from-source-requires-rust)
-  - [Quick start](#quick-start)
-  - [Commands](#commands)
-    - [IDE integration and CI mode](#ide-integration-and-ci-mode)
-  - [Standalone scripts](#standalone-scripts)
-  - [Shell activation](#shell-activation)
-    - [The user's `.Renviron`](#the-users-renviron)
-    - [The user's `.Rprofile`](#the-users-rprofile)
-  - [Shell completions](#shell-completions)
-  - [R version management](#r-version-management)
-  - [CI usage](#ci-usage)
-  - [Project layout](#project-layout)
-    - [`uvr.toml`](#uvrtoml)
-    - [Packages from any git host](#packages-from-any-git-host)
-    - [Private repositories](#private-repositories)
-      - [Resolution strategy](#resolution-strategy)
-      - [Resolve as of a date](#resolve-as-of-a-date)
-      - [Overrides and constraints](#overrides-and-constraints)
-  - [System dependencies (Linux)](#system-dependencies-linux)
-  - [Environment diagnostics](#environment-diagnostics)
-  - [Platform support](#platform-support)
+- [Rationale](#rationale)
+  - [Feature matrix](#feature-matrix)
+- [Benchmarks](#benchmarks)
+- [Installation](#installation)
+  - [Quick install (recommended)](#quick-install-recommended)
+  - [Manual download](#manual-download)
+  - [From R](#from-r)
+  - [Arch Linux (AUR)](#arch-linux-aur)
+  - [From source (requires Rust)](#from-source-requires-rust)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+  - [IDE integration and CI mode](#ide-integration-and-ci-mode)
+- [Standalone scripts](#standalone-scripts)
+- [Shell activation](#shell-activation)
+  - [The user's `.Renviron`](#the-users-renviron)
+  - [The user's `.Rprofile`](#the-users-rprofile)
+- [Shell completions](#shell-completions)
+- [R version management](#r-version-management)
+- [CI usage](#ci-usage)
+- [Project layout](#project-layout)
+  - [`uvr.toml`](#uvrtoml)
+  - [Packages from any git host](#packages-from-any-git-host)
+  - [Private repositories](#private-repositories)
+  - [Resolution strategy](#resolution-strategy)
+  - [Resolve as of a date](#resolve-as-of-a-date)
+  - [Overrides and constraints](#overrides-and-constraints)
+- [System dependencies (Linux)](#system-dependencies-linux)
+- [Environment diagnostics](#environment-diagnostics)
+- [Platform support](#platform-support)
 
 ---
 
@@ -96,6 +95,7 @@ The current results are in the [README](../README.md).
 > **Reproduce in a clean container:** `bash benchmarks/run-in-docker.sh` builds [`benchmarks/Dockerfile`](../benchmarks/Dockerfile) and runs the bench inside it. The Dockerfile pins **R version, debian base, Rust toolchain, and the CRAN-mirror PPM snapshot** — so numbers from a CI run today are directly comparable to a CI run a month from now and to a local docker-build by anyone who wants to verify the published numbers (per [#40](https://github.com/nbafrank/uvr/issues/40)). The same image runs on every tag push via [`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml); the workflow uploads `bench-results.json` as an artifact and surfaces the meta block in the GH Actions step summary.
 
 ---
+
 ## Installation
 
 ### Quick install (recommended)
@@ -714,7 +714,7 @@ export UVR_REPO_PASSWORD_INTERNAL_PPM=...
 - For a `git::` dependency, git servers take HTTP basic auth, so uvr sends the token as the password. The user name is `UVR_GIT_USER_<HOST>`, or `x-token-auth` if that is not set (Bitbucket Cloud access tokens need that name; GitLab accepts any name). From `~/.netrc`, uvr uses the `login` and `password` of the entry. uvr gives the header to git in `GIT_CONFIG_*` environment variables, which need git 2.31 or later, and never on the command line. git sends it only to the `https://` origin of the URL. There is no variable for all `git::` hosts, because it would send one token to every host that a dependency names.
 - If uvr has no token for a `git::` host, git uses its own credential helpers. For `ssh://` and `user@host:path` URLs, git uses your ssh keys and agent, and uvr sends nothing. uvr turns off the terminal prompts of git, so a private repository without credentials fails instead of waiting for input.
 
-#### Resolution strategy
+### Resolution strategy
 
 ```toml
 [resolution]
@@ -748,7 +748,7 @@ is no longer on CRAN. Bioconductor packages and custom repositories resolve
 from their index without change (a Bioconductor release has one version of
 each package). Git dependencies stay at the commit that they name.
 
-#### Resolve as of a date
+### Resolve as of a date
 
 ```toml
 [resolution]
@@ -781,7 +781,7 @@ a date in the future is an error.
 - `UVR_REPOS` has no effect on the date: lock time does not read it, and at
   sync time a mirror supplies only a binary of the exact locked version.
 
-#### Overrides and constraints
+### Overrides and constraints
 
 ```toml
 [override-dependencies]
