@@ -552,6 +552,14 @@ fn tally(entries: &[PruneEntry], reason: PruneReason) -> (u64, u64) {
         .fold((0, 0), |(count, bytes), e| (count + 1, bytes + e.bytes))
 }
 
+/// Whether `name` has the shape `download_one` gives the files it caches:
+/// an 8-hex-digit URL tag, a dash, and the URL's basename
+/// (`aaaaaaaa-rlang_1.1.4.tar.gz` and its `.tar.sha256` sidecar).
+fn is_download_cache_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 9 && bytes[..8].iter().all(u8::is_ascii_hexdigit) && bytes[8] == b'-'
+}
+
 /// Find what `uvr cache prune` removes, without removing anything.
 ///
 /// Download cache (top-level entries only; symlinks and directories such as
@@ -588,8 +596,16 @@ fn plan_prune(
             .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
             .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
             .collect();
-        // `download_one` names a sidecar `<tarball>.with_extension("sha256")`.
-        let is_sidecar = |p: &Path| p.extension().is_some_and(|ext| ext == "sha256");
+        // `download_one` names a sidecar `<tarball>.with_extension("sha256")`,
+        // and every tarball `<8 hex>-<basename>`. Only a file of that shape
+        // is uvr's: a `checksums.sha256` of the user's must survive when
+        // UVR_CACHE_DIR points at a directory uvr does not own.
+        let is_sidecar = |p: &Path| {
+            p.extension().is_some_and(|ext| ext == "sha256")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_download_cache_name)
+        };
         let live_sidecars: HashSet<PathBuf> = files
             .iter()
             .filter(|(p, _)| !is_sidecar(p))
@@ -1069,6 +1085,39 @@ mod tests {
         assert_eq!(plan.young_skipped, 0);
         // Planning removes nothing: this is what --dry-run reports.
         assert!(plan.entries.iter().all(|e| e.path.exists()));
+    }
+
+    #[test]
+    fn prune_leaves_sha256_files_that_are_not_uvrs() {
+        // UVR_CACHE_DIR may point at a directory uvr shares with the user.
+        let (_dir, cache, packages) = prune_fixture();
+        for name in ["checksums.sha256", "release-1.0.sha256", "ABCDEFG-x.sha256"] {
+            std::fs::write(cache.join(name), "user's").unwrap();
+        }
+
+        let plan = plan_prune(&cache, &packages, &minors(&["4.5"]), false, Duration::ZERO).unwrap();
+
+        let names: Vec<String> = planned(&plan).into_iter().map(|(_, n)| n).collect();
+        assert!(
+            names.contains(&"eeeeeeee-gone_1.0.tar.sha256".to_string()),
+            "uvr's orphan sidecar is still pruned: {names:?}"
+        );
+        for name in ["checksums.sha256", "release-1.0.sha256", "ABCDEFG-x.sha256"] {
+            assert!(
+                !names.contains(&name.to_string()),
+                "{name} planned: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_cache_names_are_recognised() {
+        assert!(is_download_cache_name("aaaaaaaa-rlang_1.1.4.tar.sha256"));
+        assert!(is_download_cache_name("0123abcd-0123abcd.sha256"));
+        assert!(!is_download_cache_name("checksums.sha256"));
+        assert!(!is_download_cache_name("aaaaaaa-short.sha256"));
+        assert!(!is_download_cache_name("aaaaaaaa-"));
+        assert!(!is_download_cache_name("gggggggg-x.sha256"));
     }
 
     #[test]
