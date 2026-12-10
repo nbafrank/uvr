@@ -200,6 +200,25 @@ Pure tracking section — fixes and small features land here between tags.
   decode, like the rest of the DESCRIPTION parsing.
 - **The README is short, and the full documentation lives in
   [`docs/guide.md`](docs/guide.md)** (#353).
+- **`Rscript` works in an R that uvr installed.** `Rscript` is a compiled
+  program that starts the R its build baked in, `/Library/Frameworks/R.framework`
+  on macOS or `/opt/R/<version>` in Linux builds from before mid-2026, so in
+  uvr's relocated copy it failed with "Rscript execution error: No such file
+  or directory". Package configure scripts call it as `${R_HOME}/bin/Rscript`
+  (Rhdf5lib and others that use biocmake), so their source builds failed too.
+  `uvr sync`, `uvr run` and `uvr activate` now set `RHOME`, which `Rscript`
+  reads first.
+- **The execute-bit fix reaches packages already in the cache** (#323).
+  Binary packages cached by v0.4.8 had lost their execute bits, and a cache
+  hit keeps the modes it finds, so processx and callr failed with "Permission
+  denied" again after upgrading. Binary cache entries are now versioned, so
+  the next sync downloads those packages once more. `uvr cache clean` removes
+  the old entries.
+- **`uvr sysdeps` reads installed packages' `SystemRequirements`.** On distros
+  that Posit's sysreqs API does not serve, such as Alpine, it checked only what
+  the lockfile records, which is nothing for CRAN packages, and reported every
+  dependency installed. It now reads the installed DESCRIPTION files as
+  `uvr sync` does, and says how many packages it could not check.
 
 ## v0.4.8 (2026-10-22)
 

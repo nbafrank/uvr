@@ -103,6 +103,16 @@ pub fn cache_key(
         hasher.update(b"|");
         hasher.update(flavor.as_bytes());
     }
+    // Binary entries stored before #323 were extracted without execute bits
+    // (processx's `bin/supervisor`, …), and attaching a cache entry keeps
+    // its modes, so a warm cache would bring the "Permission denied" back
+    // after an upgrade. Versioning the key retires those entries once: the
+    // next sync downloads the binary again, and the old entry stays on disk
+    // until `uvr cache clean`. Source builds and Windows, which has no
+    // execute bit, keep their keys.
+    if is_binary && cfg!(unix) {
+        hasher.update(b"|exec-bits-1");
+    }
     if let Some(p) = libr_path {
         hasher.update(b"|");
         hasher.update(p.to_string_lossy().as_bytes());
@@ -677,6 +687,38 @@ mod tests {
             cache_key("pkg", "1.0", Some("abc"), "4.4", false, None, Some("jammy")),
             cache_key("pkg", "1.0", Some("abc"), "4.4", false, None, None)
         );
+    }
+
+    /// The key as v0.4.8 computed it, before binary entries were versioned.
+    fn v048_cache_key(checksum: &str, is_binary: bool) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(checksum.as_bytes());
+        hasher.update(b"|4.4|");
+        hasher.update(if is_binary {
+            b"binary" as &[u8]
+        } else {
+            b"source"
+        });
+        hasher.update(b"|");
+        hasher.update(std::env::consts::ARCH.as_bytes());
+        hasher.update(b"-");
+        hasher.update(std::env::consts::OS.as_bytes());
+        format!("pkg-1.0-{}", &hex::encode(hasher.finalize())[..32])
+    }
+
+    #[test]
+    fn binary_entries_from_before_the_execute_bit_fix_are_not_reused() {
+        // Binary entries cached before #323 lack execute bits, and a cache
+        // hit keeps the modes it finds, so they must not be found again.
+        let binary = cache_key("pkg", "1.0", Some("abc"), "4.4", true, None, None);
+        if cfg!(unix) {
+            assert_ne!(binary, v048_cache_key("abc", true));
+        } else {
+            assert_eq!(binary, v048_cache_key("abc", true));
+        }
+        // Source builds were installed by R, with the right modes all along.
+        let source = cache_key("pkg", "1.0", Some("abc"), "4.4", false, None, None);
+        assert_eq!(source, v048_cache_key("abc", false));
     }
 
     #[test]

@@ -505,11 +505,6 @@ enum Prune {
     All,
 }
 
-/// [`install_from_lockfile`] with the R detection already done — `uvr sync`
-/// resolves R once and shares it between the #85 re-resolve check and the
-/// install, so the two can never observe different Rs. `prune` opts in to
-/// removing unused packages after a successful install (sync only).
-#[allow(clippy::too_many_arguments)]
 /// The library to install into, created if it is missing.
 ///
 /// `uvr sync` creates it before it gets here, but `add`, `import` and
@@ -535,6 +530,11 @@ fn prepare_library(
     }
 }
 
+/// [`install_from_lockfile`] with the R detection already done — `uvr sync`
+/// resolves R once and shares it between the #85 re-resolve check and the
+/// install, so the two can never observe different Rs. `prune` opts in to
+/// removing unused packages after a successful install (sync only).
+#[allow(clippy::too_many_arguments)]
 async fn install_from_lockfile_with_r(
     project: &Project,
     lockfile: &Lockfile,
@@ -1476,7 +1476,7 @@ pub(super) fn sysreq_query(
 /// the vendored rules have nothing to match on distributions Posit's API
 /// does not serve, such as Alpine.
 #[cfg(target_os = "linux")]
-fn present_sysreq_queries(
+pub(super) fn present_sysreq_queries(
     pkgs: &[&LockedPackage],
     library: &std::path::Path,
 ) -> Vec<uvr_core::sysreqs::PackageSysReqQuery> {

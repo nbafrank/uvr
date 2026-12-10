@@ -64,6 +64,22 @@ async fn report(
     Ok(())
 }
 
+/// How many of `queries` have unknown `SystemRequirements`, as opposed to
+/// none: the lockfile records nothing and `library` has no installed
+/// DESCRIPTION to read. Most packages declare none, which is not unknown.
+#[cfg(target_os = "linux")]
+fn unknown_requirements(
+    queries: &[uvr_core::sysreqs::PackageSysReqQuery],
+    library: &std::path::Path,
+) -> usize {
+    queries
+        .iter()
+        .filter(|q| {
+            q.system_requirements.is_none() && !library.join(&q.name).join("DESCRIPTION").is_file()
+        })
+        .count()
+}
+
 #[cfg(target_os = "linux")]
 async fn report(
     project: &Project,
@@ -80,10 +96,16 @@ async fn report(
         return Ok(());
     };
 
-    let queries: Vec<sysreqs::PackageSysReqQuery> = lockfile
-        .packages
-        .iter()
-        .map(|p| super::sync::sysreq_query(p, p.system_requirements.clone()))
+    // CRAN's index omits `SystemRequirements`, so the lockfile has none for
+    // CRAN packages. Fill them in from the installed DESCRIPTION, as sync
+    // does; without them the vendored rules have nothing to match where
+    // Posit's API is not available.
+    let library = project.library_path();
+    let locked: Vec<&uvr_core::lockfile::LockedPackage> = lockfile.packages.iter().collect();
+    let package_queries = super::sync::present_sysreq_queries(&locked, &library);
+    let unknown = unknown_requirements(&package_queries, &library);
+    let queries: Vec<sysreqs::PackageSysReqQuery> = package_queries
+        .into_iter()
         // The project's own `[project] system_requirements`.
         .chain(super::sync::project_sysreq_query(project))
         .collect();
@@ -109,6 +131,19 @@ async fn report(
     } else if check.lookup_failed {
         ui::warn("Could not reach Posit's sysreqs API; used the vendored rules only.");
     }
+    // Without Posit's API, a package whose SystemRequirements are unknown
+    // was not checked at all; say so rather than count it as satisfied.
+    let unchecked = if check.unsupported_distro || check.lookup_failed {
+        unknown
+    } else {
+        0
+    };
+    if unchecked > 0 {
+        ui::warn(format!(
+            "{unchecked} package(s) were not checked: the lockfile does not record their \
+             SystemRequirements and they are not installed. Run `uvr sync`, then check again."
+        ));
+    }
     if check.local_unresolved > 0 {
         ui::warn(format!(
             "{} package(s) declare SystemRequirements no vendored rule matched.",
@@ -117,7 +152,9 @@ async fn report(
     }
 
     if reported.is_empty() {
-        if all {
+        if unchecked > 0 {
+            ui::info("No missing system dependencies among the packages checked.");
+        } else if all {
             ui::success("No system dependencies for this project.");
         } else {
             ui::success("All system dependencies are installed.");
@@ -174,4 +211,36 @@ async fn report(
         return Ok(());
     }
     std::process::exit(MISSING_DEPS_EXIT);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use uvr_core::sysreqs::PackageSysReqQuery;
+
+    fn query(name: &str, reqs: Option<&str>) -> PackageSysReqQuery {
+        PackageSysReqQuery {
+            name: name.to_string(),
+            system_requirements: reqs.map(str::to_string),
+            bioc: false,
+        }
+    }
+
+    #[test]
+    fn requirements_are_unknown_only_for_packages_not_installed() {
+        let library = tempfile::tempdir().unwrap();
+        let installed = library.path().join("cli");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("DESCRIPTION"), "Package: cli\n").unwrap();
+
+        let queries = [
+            // Installed and declares none: known to need nothing.
+            query("cli", None),
+            // Recorded in the lockfile: known.
+            query("units", Some("udunits-2")),
+            // Neither recorded nor installed: unknown.
+            query("sf", None),
+        ];
+        assert_eq!(unknown_requirements(&queries, library.path()), 1);
+    }
 }
