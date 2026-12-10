@@ -2,35 +2,36 @@
 
 The complete reference for uvr. For an overview, see the [README](../README.md).
 
-- [Rationale](#rationale)
-  - [Feature matrix](#feature-matrix)
-- [Benchmarks](#benchmarks)
-- [Installation](#installation)
-  - [Quick install (recommended)](#quick-install-recommended)
-  - [Manual download](#manual-download)
-  - [From R](#from-r)
-  - [Arch Linux (AUR)](#arch-linux-aur)
-  - [From source (requires Rust)](#from-source-requires-rust)
-- [Quick start](#quick-start)
-- [Commands](#commands)
-  - [IDE integration and CI mode](#ide-integration-and-ci-mode)
-- [Standalone scripts](#standalone-scripts)
-- [Shell activation](#shell-activation)
-  - [The user's `.Renviron`](#the-users-renviron)
-  - [The user's `.Rprofile`](#the-users-rprofile)
-- [Shell completions](#shell-completions)
-- [R version management](#r-version-management)
-- [CI usage](#ci-usage)
-- [Project layout](#project-layout)
-  - [`uvr.toml`](#uvrtoml)
-  - [Packages from any git host](#packages-from-any-git-host)
-  - [Private repositories](#private-repositories)
-  - [Resolution strategy](#resolution-strategy)
-  - [Resolve as of a date](#resolve-as-of-a-date)
-  - [Overrides and constraints](#overrides-and-constraints)
-- [System dependencies (Linux)](#system-dependencies-linux)
-- [Environment diagnostics](#environment-diagnostics)
-- [Platform support](#platform-support)
+- [uvr guide](#uvr-guide)
+  - [Rationale](#rationale)
+    - [Feature matrix](#feature-matrix)
+  - [Benchmarks](#benchmarks)
+  - [Installation](#installation)
+    - [Quick install (recommended)](#quick-install-recommended)
+    - [Manual download](#manual-download)
+    - [From R](#from-r)
+    - [Arch Linux (AUR)](#arch-linux-aur)
+    - [From source (requires Rust)](#from-source-requires-rust)
+  - [Quick start](#quick-start)
+  - [Commands](#commands)
+    - [IDE integration and CI mode](#ide-integration-and-ci-mode)
+  - [Standalone scripts](#standalone-scripts)
+  - [Shell activation](#shell-activation)
+    - [The user's `.Renviron`](#the-users-renviron)
+    - [The user's `.Rprofile`](#the-users-rprofile)
+  - [Shell completions](#shell-completions)
+  - [R version management](#r-version-management)
+  - [CI usage](#ci-usage)
+  - [Project layout](#project-layout)
+    - [`uvr.toml`](#uvrtoml)
+    - [Packages from any git host](#packages-from-any-git-host)
+    - [Private repositories](#private-repositories)
+    - [Resolution strategy](#resolution-strategy)
+    - [Resolve as of a date](#resolve-as-of-a-date)
+    - [Overrides and constraints](#overrides-and-constraints)
+  - [System dependencies (Linux)](#system-dependencies-linux)
+  - [Environment diagnostics](#environment-diagnostics)
+  - [Platform support](#platform-support)
 
 ---
 
@@ -817,6 +818,8 @@ version of each package, thus an override there can only select that
 version. An override on a git
 dependency is an error: pin a git dependency with `rev`. A constraint on a git
 dependency is checked like any other requirement.
+
+---
 
 ## System dependencies (Linux)
 
