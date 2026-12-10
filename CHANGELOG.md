@@ -219,6 +219,11 @@ Pure tracking section — fixes and small features land here between tags.
   the lockfile records, which is nothing for CRAN packages, and reported every
   dependency installed. It now reads the installed DESCRIPTION files as
   `uvr sync` does, and says how many packages it could not check.
+- **`uvr cache prune` leaves `.sha256` files that are not uvr's.** It took
+  any `*.sha256` file at the top of the download cache without a matching
+  tarball for a leftover sidecar, so with `UVR_CACHE_DIR` pointing at a shared
+  directory it deleted files such as `checksums.sha256`. Only files named the
+  way uvr names its downloads, `<8 hex digits>-<file>`, are judged now.
 
 ## v0.4.8 (2026-10-22)
 
