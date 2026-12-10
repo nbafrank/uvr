@@ -726,15 +726,18 @@ async fn install_from_lockfile_with_r(
 
     if to_install.is_empty() {
         #[cfg(target_os = "linux")]
-        if !present.is_empty() {
-            let client = crate::commands::util::build_client()?;
-            let r_bin_dir = r_info.as_ref().and_then(|(bin, _)| bin.parent());
-            check_system_requirements(
-                &client,
-                &present_sysreq_queries(&present, &library),
-                r_bin_dir,
-            )
-            .await?;
+        {
+            let mut queries = present_sysreq_queries(&present, &library);
+            // The project's own requirements still need checking when every
+            // package is installed: a package built from this checkout fails
+            // at configure without them. Only with the install flag, like the
+            // quiet up-to-date path otherwise.
+            queries.extend(project_sysreq_query(project).filter(|_| sysreqs_install_enabled()));
+            if !queries.is_empty() {
+                let client = crate::commands::util::build_client()?;
+                let r_bin_dir = r_info.as_ref().and_then(|(bin, _)| bin.parent());
+                check_system_requirements(&client, &queries, r_bin_dir).await?;
+            }
         }
         if do_prune {
             prune_unused_packages(&library, lockfile, prune_all);
@@ -1284,6 +1287,7 @@ async fn install_from_lockfile_with_r(
                     )
                 })
                 .chain(present_sysreq_queries(&present, &library))
+                .chain(project_sysreq_query(project))
                 .collect();
             check_system_requirements(&client, &queries, r_binary.parent()).await?;
         }
@@ -1402,13 +1406,12 @@ async fn install_from_lockfile_with_r(
     } else {
         // Every package came from the cache, so the check above never ran.
         #[cfg(target_os = "linux")]
-        if !present.is_empty() {
-            check_system_requirements(
-                &client,
-                &present_sysreq_queries(&present, &library),
-                r_binary.parent(),
-            )
-            .await?;
+        {
+            let mut queries = present_sysreq_queries(&present, &library);
+            queries.extend(project_sysreq_query(project).filter(|_| sysreqs_install_enabled()));
+            if !queries.is_empty() {
+                check_system_requirements(&client, &queries, r_binary.parent()).await?;
+            }
         }
     }
 
@@ -1449,7 +1452,7 @@ async fn install_from_lockfile_with_r(
 
 /// A sysreqs query for a locked package with the given `SystemRequirements`.
 #[cfg(target_os = "linux")]
-fn sysreq_query(
+pub(super) fn sysreq_query(
     pkg: &LockedPackage,
     system_requirements: Option<String>,
 ) -> uvr_core::sysreqs::PackageSysReqQuery {
@@ -1487,6 +1490,26 @@ fn present_sysreq_queries(
             sysreq_query(p, declared)
         })
         .collect()
+}
+
+/// A sysreqs query for the project's own `[project] system_requirements`.
+///
+/// Routed like a Bioconductor package, to the vendored rules only: the
+/// project's name is no CRAN identity for Posit's API to look up.
+#[cfg(target_os = "linux")]
+pub(super) fn project_sysreq_query(
+    project: &Project,
+) -> Option<uvr_core::sysreqs::PackageSysReqQuery> {
+    let reqs = project.manifest.system_requirements()?;
+    let name = match project.manifest.project.name.trim() {
+        "" => "project",
+        name => name,
+    };
+    Some(uvr_core::sysreqs::PackageSysReqQuery {
+        name: name.to_string(),
+        system_requirements: Some(reqs.to_string()),
+        bioc: true,
+    })
 }
 
 /// Check `queries` for missing system dependencies, then report them or, with
@@ -3020,6 +3043,32 @@ mod tests {
             ..Default::default()
         };
         assert!(!local_check_incomplete(&with_missing, 40));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn project_system_requirements_become_a_local_rules_query() {
+        let project = |toml: &str| Project {
+            root: PathBuf::from("/nonexistent"),
+            manifest: toml.parse().unwrap(),
+            manifest_source: uvr_core::project::ManifestSource::Toml,
+        };
+
+        let query = project_sysreq_query(&project(
+            "[project]\nname = \"terra\"\nsystem_requirements = \"GDAL, PROJ\"\n",
+        ))
+        .unwrap();
+        assert_eq!(query.name, "terra");
+        assert_eq!(query.system_requirements.as_deref(), Some("GDAL, PROJ"));
+        assert!(query.bioc, "the project name is no CRAN identity");
+
+        let query = project_sysreq_query(&project(
+            "[project]\nname = \"\"\nsystem_requirements = \"hdf5\"\n",
+        ))
+        .unwrap();
+        assert_eq!(query.name, "project");
+
+        assert!(project_sysreq_query(&project("[project]\nname = \"t\"\n")).is_none());
     }
 
     #[cfg(target_os = "linux")]

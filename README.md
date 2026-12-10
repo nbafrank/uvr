@@ -646,6 +646,11 @@ mypkg = { path = "../mypkg" }
 testthat = "*"
 ```
 
+`system_requirements` (optional, under `[project]`) lists the project's own
+system libraries in the format of a DESCRIPTION `SystemRequirements` field,
+for example `system_requirements = "GDAL (>= 2.2.3), PROJ, GEOS"`. See
+[System dependencies](#system-dependencies-linux).
+
 `r_version` takes a requirement (`">=4.3.0"`, `"^4.5"`, `"==4.5.3"`) or a bare
 version, which pins R like `.r-version` does: `"4.5.3"` selects exactly R
 4.5.3, and `"4.5"` selects the newest installed 4.5.x.
@@ -891,6 +896,10 @@ rules vendored into uvr, cross-checked against Posit's sysreqs API when
 reachable. With the flag, packages already in the library are checked too,
 so a fresh container that mounts an existing library gets the system
 libraries those packages load.
+
+A package project's own `SystemRequirements` are included too: set
+`system_requirements` under `[project]` in `uvr.toml`, or let `uvr init` copy
+it from DESCRIPTION. A project without `uvr.toml` reads it from DESCRIPTION.
 
 ---
 
