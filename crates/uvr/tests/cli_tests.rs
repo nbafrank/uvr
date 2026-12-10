@@ -2667,6 +2667,64 @@ echo "AFTER_VENV venv=${VIRTUAL_ENV:-unset}"
     );
 }
 
+// POSIX shells only: on Windows `bash` can be the WSL launcher with no distro.
+#[cfg(unix)]
+#[test]
+fn test_uvr_deactivate_keeps_a_venv_activated_after_uvr() {
+    // A venv activated *after* uvr defines its own `deactivate` over uvr's
+    // alias. uvr_deactivate used to remove it anyway, leaving the venv
+    // active with no way out. Python's activate script does exactly this:
+    // define `deactivate`, then call `deactivate nondestructive`.
+    if !have_r() {
+        eprintln!("skipping: no R on PATH");
+        return;
+    }
+    let dir = init_project("venvafter");
+    let out = uvr_cmd()
+        .args(["activate", "--emit", "sh"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    let script = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    fs::write(dir.path().join("emitted.sh"), &script).unwrap();
+    fs::write(
+        dir.path().join("drive.sh"),
+        r#". ./emitted.sh
+deactivate() {
+    if [ "${1-}" != nondestructive ]; then echo "VENV-RAN"; unset VIRTUAL_ENV; unset -f deactivate; fi
+}
+deactivate nondestructive
+VIRTUAL_ENV=/fake/venv; export VIRTUAL_ENV
+uvr_deactivate
+echo "AFTER_UVR libs=${R_LIBS_USER:-unset} venv=${VIRTUAL_ENV:-unset}"
+deactivate
+echo "AFTER_VENV venv=${VIRTUAL_ENV:-unset}"
+"#,
+    )
+    .unwrap();
+
+    // `sh` is dash on Debian/Ubuntu (no `typeset -f`), bash elsewhere.
+    for shell in ["sh", "bash", "zsh"] {
+        let Ok(res) = std::process::Command::new(shell)
+            .arg("./drive.sh")
+            .current_dir(dir.path())
+            .output()
+        else {
+            continue; // shell not installed
+        };
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("AFTER_UVR libs=unset venv=/fake/venv"),
+            "{shell}: uvr_deactivate did not restore the shell, or touched the venv:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("VENV-RAN") && stdout.contains("AFTER_VENV venv=unset"),
+            "{shell}: uvr_deactivate removed the venv's deactivate:\n{stdout}{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
 #[test]
 fn test_activate_emit_every_shell_succeeds() {
     if !have_r() {
@@ -3875,6 +3933,43 @@ fn test_sysdeps_without_a_lockfile_says_to_run_lock() {
 }
 
 #[test]
+fn test_sysdeps_reports_the_project_system_requirements() {
+    // An empty lock used to end the command early; the project's own
+    // `system_requirements` must still be matched. The project query takes
+    // the vendored-rules route, so this needs no network.
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("uvr.toml"),
+        "[project]\nname = \"sdproj\"\nsystem_requirements = \"libxml2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("uvr.lock"), "[r]\nversion = \"4.5.1\"\n").unwrap();
+    let out = uvr_cmd()
+        .args(["sysdeps", "--all"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!text.contains("No packages in uvr.lock"), "{text}");
+    // Skipped where /etc/os-release has no VERSION_ID, such as Arch.
+    #[cfg(target_os = "linux")]
+    if uvr_core::sysreqs::detect_linux_distro().is_some() {
+        // Listed by project name, or flagged as unmatched on a distribution
+        // the vendored rules do not cover.
+        assert!(
+            text.contains("sdproj") || text.contains("no vendored rule matched"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn test_sysdeps_outside_a_project_fails() {
     let dir = TempDir::new().unwrap();
     uvr_cmd()
@@ -3882,4 +3977,59 @@ fn test_sysdeps_outside_a_project_fails() {
         .current_dir(dir.path())
         .assert()
         .failure();
+}
+
+// ─── sync: system deps of installed packages ─────────────────────
+
+/// A project whose only locked package, a Bioconductor one, is already in
+/// the library and declares a requirement no vendored rule matches.
+/// Bioconductor takes the local-rules route, so the check needs no network.
+#[cfg(target_os = "linux")]
+fn project_with_installed_bioc_package() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("uvr.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    fs::write(
+        dir.path().join("uvr.lock"),
+        "[r]\nversion = \"*\"\n\n[[package]]\nname = \"fakebioc\"\n\
+         version = \"1.0.0\"\nsource = \"bioconductor\"\n",
+    )
+    .unwrap();
+    let pkg = dir.path().join(".uvr").join("library").join("fakebioc");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("DESCRIPTION"),
+        "Package: fakebioc\nVersion: 1.0.0\nSystemRequirements: uvr-test-unmatched-lib\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sync_checks_installed_packages_only_with_install_system_deps() {
+    if uvr_core::sysreqs::detect_linux_distro().is_none() {
+        eprintln!("skipping: unidentified Linux distribution");
+        return;
+    }
+    let dir = project_with_installed_bioc_package();
+    let unverified = "System dependencies unverified for 1 package(s)";
+
+    uvr_cmd()
+        .args(["sync"])
+        .env("UVR_NO_COMPANION", "1")
+        .env_remove("UVR_INSTALL_SYSREQS")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Everything is up to date"))
+        .stderr(predicate::str::contains(unverified).not());
+
+    uvr_cmd()
+        .args(["sync", "--install-system-deps"])
+        .env("UVR_NO_COMPANION", "1")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Everything is up to date"))
+        .stderr(predicate::str::contains(unverified));
 }

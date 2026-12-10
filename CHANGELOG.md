@@ -7,6 +7,25 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`uvr sync --install-system-deps` also covers packages already in the
+  library.** The check looked only at packages being installed, so a library
+  shared between containers (or restored from a cache) kept its R packages
+  while a fresh container lacked the system libraries they load, and e.g.
+  units failed without libudunits2. With the flag (or
+  `UVR_INSTALL_SYSREQS=1`), locked packages already installed and package
+  cache hits are checked too, reading `SystemRequirements` from their
+  installed DESCRIPTION, and only the missing libraries are installed.
+  Without the flag nothing changes.
+- **`[project] system_requirements` declares the project's own system
+  libraries.** A package checkout synced to build or develop it got its
+  dependencies' system libraries but never its own, so e.g. terra failed at
+  configure without GDAL. The key takes the free-text format of a
+  DESCRIPTION `SystemRequirements` field and is matched against the vendored
+  rules by `uvr sync` and `uvr sysdeps`; with `--install-system-deps`, sync
+  installs what is missing even when every package is already installed.
+  `uvr init` imports it from DESCRIPTION, and a project without `uvr.toml`
+  reads it from DESCRIPTION directly. It does not affect resolution, so a
+  frozen lock stays valid when it changes.
 - **Binary installs keep the execute bit on files that ship it** (#323).
   Extraction created every file with the default mode, so processx's
   `bin/px`, `bin/sock` and `bin/supervisor` landed `-rw-r--r--` and callr,
@@ -147,6 +166,40 @@ Pure tracking section — fixes and small features land here between tags.
   now query `dpkg-query` for installed packages and their `Provides:` fields
   (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
   entries, eliminating false missing-package warnings.
+- **Four-part versions sort in R's order** (v0.4.8 known issue). uvr stores
+  `1.0.8.3` as `1.0.8-4.3`, and semver puts that below `1.0.8`. Once old CRAN
+  releases were loaded (lowest resolution, overrides, upper bounds), both were
+  candidates, so `Rcpp >= 1.1.0` under `--resolution lowest-direct` locked
+  1.1.0.8 instead of 1.1.0, and `> 1.1.0` skipped 1.1.0.8 and 1.1.1 and locked
+  1.1.1-1.1. Loading history also dropped a `1.0.8` that sat below a current
+  `1.0.8.3`. Versions now sort and match as R orders them
+  (`1.0.8 < 1.0.8.3 < 1.0.9`), and a four-part floor such as `>= 1.6.9.27` no
+  longer admits 1.6.9.
+- **`uvr_deactivate` keeps a venv's `deactivate`** (v0.4.8 known issue). When
+  a Python venv was activated after uvr, the venv defined its own
+  `deactivate` over uvr's alias, and `uvr_deactivate` then removed it, leaving
+  the venv active with no way to leave it. uvr now removes `deactivate` only
+  while it is still uvr's (bash, zsh, fish and PowerShell check the function;
+  in dash, a changed `VIRTUAL_ENV` shows that a venv took the name).
+- **Bioconductor packages install as binaries on Linux.** `uvr sync` built
+  every Bioconductor package from source on Linux, because bioconductor.org
+  has no Linux binaries. Posit Package Manager's Bioconductor mirror does,
+  for the same distros as its CRAN repo, so sync now asks it first. On Ubuntu
+  24.04 with R 4.6, `S4Vectors` and its dependencies install as binaries with
+  no compiler present. Packages that the mirror hasn't built, such as those
+  of older Bioconductor releases, still build from source as before.
+- **A spent GitHub rate limit says so.** GitHub answers a spent limit with
+  HTTP 403, and uvr reported it as a refusal, advising a token "if the
+  repository is private", even for public ones. Locking and syncing now
+  report the rate limit, when it resets, and how to raise it: set
+  `GITHUB_PAT`, such as with `export GITHUB_PAT=$(gh auth token)`.
+- **A package whose installed DESCRIPTION isn't UTF-8 counts as installed**
+  (#350). `uvr sync` read DESCRIPTION as UTF-8 to tell whether a locked
+  package was already in the library, so a Latin-1 one failed the read and
+  the package was reinstalled on every sync. It is now read with a lossy
+  decode, like the rest of the DESCRIPTION parsing.
+- **The README is short, and the full documentation lives in
+  [`docs/guide.md`](docs/guide.md)** (#353).
 
 ## v0.4.8 (2026-10-22)
 

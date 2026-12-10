@@ -694,10 +694,22 @@ async fn install_from_lockfile_with_r(
 
     let all_ordered = topological_install_order(&lockfile.packages)
         .context("Failed to determine install order")?;
-    let to_install: Vec<&LockedPackage> = all_ordered
+    let (installed, to_install): (Vec<&LockedPackage>, Vec<&LockedPackage>) = all_ordered
         .into_iter()
-        .filter(|p| !is_installed(p, &library))
-        .collect();
+        .partition(|p| is_installed(p, &library));
+
+    // With `--install-system-deps`, locked packages already in the library
+    // get their system dependencies checked too. A library volume shared
+    // between containers carries the R packages but not the system
+    // libraries they load, so skipping them leaves e.g. units without
+    // libudunits2 in a fresh container. Off without the flag: reporting
+    // missing libraries for packages nobody is installing would be noise.
+    #[cfg(target_os = "linux")]
+    let check_present = sysreqs_install_enabled();
+    #[cfg(target_os = "linux")]
+    let mut present: Vec<&LockedPackage> = if check_present { installed } else { Vec::new() };
+    #[cfg(not(target_os = "linux"))]
+    let _ = installed;
 
     // Install the uvr R companion package if not already present.
     // Skip the (expensive) R version check when all packages are up to date
@@ -713,6 +725,20 @@ async fn install_from_lockfile_with_r(
     }
 
     if to_install.is_empty() {
+        #[cfg(target_os = "linux")]
+        {
+            let mut queries = present_sysreq_queries(&present, &library);
+            // The project's own requirements still need checking when every
+            // package is installed: a package built from this checkout fails
+            // at configure without them. Only with the install flag, like the
+            // quiet up-to-date path otherwise.
+            queries.extend(project_sysreq_query(project).filter(|_| sysreqs_install_enabled()));
+            if !queries.is_empty() {
+                let client = crate::commands::util::build_client()?;
+                let r_bin_dir = r_info.as_ref().and_then(|(bin, _)| bin.parent());
+                check_system_requirements(&client, &queries, r_bin_dir).await?;
+            }
+        }
         if do_prune {
             prune_unused_packages(&library, lockfile, prune_all);
         }
@@ -889,6 +915,12 @@ async fn install_from_lockfile_with_r(
         for pkg in &cache_hits {
             ui::bullet_dim(format!("{} {} — cached", pkg.name, pkg.version));
         }
+    }
+
+    // A cache hit is in the library now, as present as an installed package.
+    #[cfg(target_os = "linux")]
+    if check_present {
+        present.extend(cache_hits.iter().copied());
     }
 
     // ── Phase 2: download + install remaining packages ────────────────
@@ -1234,282 +1266,30 @@ async fn install_from_lockfile_with_r(
         // index-level lookup wouldn't be.
         #[cfg(target_os = "linux")]
         {
-            use uvr_core::sysreqs;
-
-            if let Some(distro) = sysreqs::detect_linux_distro() {
-                let queries: Vec<sysreqs::PackageSysReqQuery> = to_install
-                    .iter()
-                    .map(|p| sysreqs::PackageSysReqQuery {
-                        name: p.name.clone(),
-                        system_requirements: p
-                            .system_requirements
+            // `present` covers locked packages already in the library and
+            // cache hits; it is empty unless the install flag is set. A
+            // cache hit has no tarball in this run, so its query comes from
+            // the installed DESCRIPTION there, leaving `cache_misses` (the
+            // rest of `to_install`) to query here.
+            let pending: &[&LockedPackage] = if check_present {
+                &cache_misses
+            } else {
+                &to_install
+            };
+            let queries: Vec<uvr_core::sysreqs::PackageSysReqQuery> = pending
+                .iter()
+                .map(|p| {
+                    sysreq_query(
+                        p,
+                        p.system_requirements
                             .clone()
                             .or_else(|| tarball_sysreqs(&p.name, &plans, &results)),
-                        // A path package's name is no CRAN identity either, so
-                        // it takes the local-rules route like Bioconductor.
-                        bioc: matches!(
-                            p.source,
-                            uvr_core::lockfile::PackageSource::Bioconductor
-                                | uvr_core::lockfile::PackageSource::Local { .. }
-                        ),
-                    })
-                    .collect();
-
-                if !queries.is_empty() {
-                    let check = sysreqs::check_system_deps(&client, &queries, &distro).await?;
-                    for description in &check.overrides_applied {
-                        ui::info_err(format!("System dependency override: {description}"));
-                    }
-
-                    // #30 follow-up: only fire the unsupported-distro warning
-                    // when at least one package actually declares
-                    // `SystemRequirements`. pat-s reported that on Alpine 3.23.x
-                    // a binaries-only install of `cli/glue/rlang` (no sysreqs
-                    // at all) still triggered the loud "System dependency check
-                    // skipped" warning, which reads as a real problem when in
-                    // fact nothing needed checking. Gate on the presence of
-                    // sysreqs so the warning fires only when there's actually
-                    // a check we couldn't perform.
-                    //
-                    // Counted, not `any()`: the gate below asks whether the
-                    // local rules covered *every* declaring package, so it
-                    // needs the denominator, not just "at least one".
-                    let pkgs_with_sysreqs = queries
-                        .iter()
-                        .filter(|q| {
-                            q.system_requirements
-                                .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty())
-                        })
-                        .count();
-
-                    if check.lookup_failed && local_check_incomplete(&check, pkgs_with_sysreqs) {
-                        // The sysreqs API couldn't be reached/parsed for at least
-                        // one package and the local-rules fallback found nothing
-                        // missing (#148). Say the check was degraded rather than
-                        // silently implying it passed.
-                        eprintln!();
-                        ui::warn_block(
-                            "System dependency check degraded",
-                            vec![
-                                "The Posit sysreqs API could not be consulted (network or service issue); the vendored local rules were used instead.".to_string(),
-                                "Packages with system-library requirements may fail to compile from source if the local rules missed something.".to_string(),
-                            ],
-                        );
-                        eprintln!();
-                    } else if check.unsupported_distro
-                        && local_check_incomplete(&check, pkgs_with_sysreqs)
-                    {
-                        // The API declined this distro AND the vendored rules
-                        // did not cover every declaring package. Only then was
-                        // part of the check genuinely skipped: for the packages
-                        // the local rules did resolve, an empty `missing` means
-                        // every requirement is already installed.
-                        eprintln!();
-                        ui::warn_block(
-                            &format!("System dependency check skipped on {distro}"),
-                            vec![
-                                "Posit's sysreqs API doesn't serve this distribution, and no vendored rule matched the declared SystemRequirements.".to_string(),
-                                "Packages with system-library requirements may fail to compile from source.".to_string(),
-                            ],
-                        );
-                        ui::hint(
-                            "Install build prerequisites manually (e.g. libxml2-dev, libcurl-dev, libssl-dev) if source builds fail.",
-                        );
-                        eprintln!();
-                    } else if check.missing.is_empty() && check.local_unresolved > 0 {
-                        // The index fetch itself was fine, so neither flag
-                        // above is set — but some packages took the local
-                        // route anyway (Bioc always does, #202) and declared
-                        // requirements no vendored rule matched. Saying
-                        // nothing here would report a check that never
-                        // happened as a check that passed.
-                        eprintln!();
-                        ui::warn_block(
-                            &format!(
-                                "System dependencies unverified for {} package(s)",
-                                check.local_unresolved
-                            ),
-                            vec![
-                                "They declare SystemRequirements that no vendored rule matched, and Posit's sysreqs API doesn't cover them (it is CRAN-only, so Bioconductor packages always take this path).".to_string(),
-                                "They may fail to compile from source if a system library is missing.".to_string(),
-                            ],
-                        );
-                        eprintln!();
-                    } else if !check.missing.is_empty() {
-                        let missing = &check.missing;
-                        let all_pkgs: Vec<&str> = missing
-                            .values()
-                            .flat_map(|reqs| reqs.iter().map(|r| r.package.as_str()))
-                            .collect::<std::collections::BTreeSet<&str>>()
-                            .into_iter()
-                            .collect();
-
-                        eprintln!();
-                        // Structured warning with a loud `⚠ WARN` header and one
-                        // bullet per package → missing deps. The user's fix is
-                        // delivered as a proper hint below, not an extra warn line.
-                        let body: Vec<String> = missing
-                            .iter()
-                            .map(|(pkg_name, reqs)| {
-                                let names: Vec<&str> =
-                                    reqs.iter().map(|r| r.package.as_str()).collect();
-                                format!("{pkg_name} needs: {}", names.join(", "))
-                            })
-                            .collect();
-                        ui::warn_block(
-                            &format!(
-                                "Missing system dependencies for {} package(s)",
-                                missing.len()
-                            ),
-                            body,
-                        );
-                        // Pick the platform's installer (returns None when sudo
-                        // is needed but missing — reviewer-flagged regression
-                        // in minimal containers). For the display hint, fall
-                        // back to a manual command shape so the user still has
-                        // an actionable line even when uvr can't run it.
-                        let installer = pick_sysreqs_installer(&all_pkgs);
-                        // The display hint is needed even when uvr can't run
-                        // the install (no sudo, or no package manager it
-                        // knows). Naming the packages and admitting uvr
-                        // doesn't know the command beats naming a command
-                        // that isn't installed (#226).
-                        let install_cmd_display = match &installer {
-                            Some((prog, args)) => format!("{} {}", prog, args.join(" ")),
-                            None => match uvr_core::sysreqs::PackageManager::detect() {
-                                Some(pm) => pm.install_command(&all_pkgs),
-                                None => String::new(),
-                            },
-                        };
-                        let install_hint = sysreqs_install_hint(&install_cmd_display, &all_pkgs);
-
-                        let want_run = sysreqs_install_enabled();
-                        match (want_run, installer) {
-                            (true, None) => {
-                                ui::warn(
-                                    "--install-system-deps requested, but `sudo` is not on PATH and uvr is not running as root.",
-                                );
-                                // Same shape as the `(false, _)` arm below:
-                                // the package-manager command alone is not a
-                                // working recipe when a rule needs a repo
-                                // enabled first (EPEL, crb), so print the
-                                // setup commands here too rather than handing
-                                // the user a line that fails when pasted.
-                                for cmd in &check.pre_install {
-                                    ui::hint(format!("First run: {}", cmd.command));
-                                }
-                                ui::hint(&install_hint);
-                                for cmd in &check.post_install {
-                                    ui::hint(format!("Then run: {}", cmd.command));
-                                }
-                                ui::hint("Or run uvr as root in this container.");
-                            }
-                            (true, Some((install_program, install_args))) => {
-                                // Before consent, not after: the prompt below
-                                // names only the package-manager command, but
-                                // answering yes also authorises every
-                                // pre_install/post_install command a rule
-                                // carries. See `print_sysreqs_disclosure` for
-                                // what it prints and why it prints it there.
-                                print_sysreqs_disclosure(
-                                    &check.pre_install,
-                                    &install_cmd_display,
-                                    &check.post_install,
-                                );
-                                if confirm_sysreqs_install(&install_cmd_display)? {
-                                    // Refresh the package index first where the
-                                    // manager needs it: fresh openSUSE/Arch
-                                    // containers ship no synced metadata at all,
-                                    // and the install would report "package not
-                                    // found" for packages that exist. Best-effort
-                                    // — a failed refresh still lets the install
-                                    // try (it may have usable cached lists).
-                                    //
-                                    // Before the rules' own setup, not after:
-                                    // `gdal.json` opens its Ubuntu pre_install
-                                    // with `apt-get install -y
-                                    // software-properties-common`, which needs
-                                    // lists a fresh container doesn't have. The
-                                    // rules re-refresh themselves where their own
-                                    // repo additions require it (that same rule
-                                    // ends with `apt-get update` after the PPA).
-                                    run_sysreqs_refresh();
-                                    // Setup next: several rules need a repo
-                                    // enabled (EPEL, crb) before their packages
-                                    // exist. Entries contain shell operators,
-                                    // so they go through `sh -c`. A failed
-                                    // setup step bails: the package install
-                                    // below would fail anyway.
-                                    //
-                                    // No R bin dir, hence no `PATH` override
-                                    // at all: nothing in a `pre_install` rule
-                                    // needs R, and leaving `PATH` alone keeps
-                                    // sudo's `secure_path` in force for these
-                                    // root-run shell strings.
-                                    run_rule_commands(&check.pre_install, "setup", None, true)?;
-                                    // stderr, like the disclosure above: this
-                                    // is the audit trail for what was just
-                                    // consented to, not command output.
-                                    ui::info_err(format!("Running: {install_cmd_display}"));
-                                    let mut cmd = std::process::Command::new(&install_program);
-                                    cmd.args(&install_args);
-                                    if let Some(pm) = uvr_core::sysreqs::PackageManager::detect() {
-                                        for (k, v) in pm.install_env() {
-                                            cmd.env(k, v);
-                                        }
-                                    }
-                                    let status = cmd.status().with_context(|| {
-                                        format!("Failed to spawn {install_program}")
-                                    })?;
-                                    if !status.success() {
-                                        anyhow::bail!(
-                                            "System dependency install failed (exit {}). \
-                                             Re-run `{install_cmd_display}` manually or \
-                                             install the listed libraries before retrying `uvr sync`.",
-                                            status.code().unwrap_or(-1)
-                                        );
-                                    }
-                                    // Post-install runs after the packages
-                                    // are already installed, so a failure
-                                    // here (e.g. `R CMD javareconf` still
-                                    // missing something) warns and continues
-                                    // instead of failing an otherwise-
-                                    // successful sync.
-                                    run_rule_commands(
-                                        &check.post_install,
-                                        "post-install",
-                                        r_binary.parent(),
-                                        false,
-                                    )?;
-                                    ui::success("System dependencies installed.");
-                                } else {
-                                    ui::hint(&install_hint);
-                                    ui::hint(
-                                        "Continuing — some packages may fail to compile without these.",
-                                    );
-                                }
-                            }
-                            (false, _) => {
-                                for cmd in &check.pre_install {
-                                    ui::hint(format!("First run: {}", cmd.command));
-                                }
-                                ui::hint(&install_hint);
-                                for cmd in &check.post_install {
-                                    ui::hint(format!("Then run: {}", cmd.command));
-                                }
-                                ui::hint(
-                                    "Or set --install-system-deps / UVR_INSTALL_SYSREQS=1 to let uvr run that for you.",
-                                );
-                                ui::hint(
-                                    "Continuing — some packages may fail to compile without these.",
-                                );
-                            }
-                        }
-                        eprintln!();
-                    }
-                }
-            }
+                    )
+                })
+                .chain(present_sysreq_queries(&present, &library))
+                .chain(project_sysreq_query(project))
+                .collect();
+            check_system_requirements(&client, &queries, r_binary.parent()).await?;
         }
 
         let installer = RCmdInstall::new(r_binary.to_string_lossy());
@@ -1623,6 +1403,16 @@ async fn install_from_lockfile_with_r(
             }
         }
         pb.finish_and_clear();
+    } else {
+        // Every package came from the cache, so the check above never ran.
+        #[cfg(target_os = "linux")]
+        {
+            let mut queries = present_sysreq_queries(&present, &library);
+            queries.extend(project_sysreq_query(project).filter(|_| sysreqs_install_enabled()));
+            if !queries.is_empty() {
+                check_system_requirements(&client, &queries, r_binary.parent()).await?;
+            }
+        }
     }
 
     // Final summary: "✓ Ready — N packages in 1.8s" + cache hit rate subtitle.
@@ -1657,6 +1447,327 @@ async fn install_from_lockfile_with_r(
         write_library_r_sentinel(&library, &r_minor(current_r));
     }
 
+    Ok(())
+}
+
+/// A sysreqs query for a locked package with the given `SystemRequirements`.
+#[cfg(target_os = "linux")]
+pub(super) fn sysreq_query(
+    pkg: &LockedPackage,
+    system_requirements: Option<String>,
+) -> uvr_core::sysreqs::PackageSysReqQuery {
+    uvr_core::sysreqs::PackageSysReqQuery {
+        name: pkg.name.clone(),
+        system_requirements,
+        // A path package's name is no CRAN identity either, so
+        // it takes the local-rules route like Bioconductor.
+        bioc: matches!(
+            pkg.source,
+            uvr_core::lockfile::PackageSource::Bioconductor
+                | uvr_core::lockfile::PackageSource::Local { .. }
+        ),
+    }
+}
+
+/// Sysreqs queries for packages already in `library`.
+///
+/// The lockfile's `SystemRequirements` is `None` for CRAN packages (see
+/// `tarball_sysreqs`), so the installed DESCRIPTION fills it in. Without it
+/// the vendored rules have nothing to match on distributions Posit's API
+/// does not serve, such as Alpine.
+#[cfg(target_os = "linux")]
+fn present_sysreq_queries(
+    pkgs: &[&LockedPackage],
+    library: &std::path::Path,
+) -> Vec<uvr_core::sysreqs::PackageSysReqQuery> {
+    pkgs.iter()
+        .map(|p| {
+            let declared = p
+                .system_requirements
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| installed_system_requirements(&p.name, library));
+            sysreq_query(p, declared)
+        })
+        .collect()
+}
+
+/// A sysreqs query for the project's own `[project] system_requirements`.
+///
+/// Routed like a Bioconductor package, to the vendored rules only: the
+/// project's name is no CRAN identity for Posit's API to look up.
+#[cfg(target_os = "linux")]
+pub(super) fn project_sysreq_query(
+    project: &Project,
+) -> Option<uvr_core::sysreqs::PackageSysReqQuery> {
+    let reqs = project.manifest.system_requirements()?;
+    let name = match project.manifest.project.name.trim() {
+        "" => "project",
+        name => name,
+    };
+    Some(uvr_core::sysreqs::PackageSysReqQuery {
+        name: name.to_string(),
+        system_requirements: Some(reqs.to_string()),
+        bioc: true,
+    })
+}
+
+/// Check `queries` for missing system dependencies, then report them or, with
+/// `--install-system-deps` / `UVR_INSTALL_SYSREQS=1`, install them.
+#[cfg(target_os = "linux")]
+async fn check_system_requirements(
+    client: &reqwest::Client,
+    queries: &[uvr_core::sysreqs::PackageSysReqQuery],
+    r_bin_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    use uvr_core::sysreqs;
+
+    let Some(distro) = sysreqs::detect_linux_distro() else {
+        return Ok(());
+    };
+    if queries.is_empty() {
+        return Ok(());
+    }
+    let check = sysreqs::check_system_deps(client, queries, &distro).await?;
+    for description in &check.overrides_applied {
+        ui::info_err(format!("System dependency override: {description}"));
+    }
+
+    // #30 follow-up: only fire the unsupported-distro warning
+    // when at least one package actually declares
+    // `SystemRequirements`. pat-s reported that on Alpine 3.23.x
+    // a binaries-only install of `cli/glue/rlang` (no sysreqs
+    // at all) still triggered the loud "System dependency check
+    // skipped" warning, which reads as a real problem when in
+    // fact nothing needed checking. Gate on the presence of
+    // sysreqs so the warning fires only when there's actually
+    // a check we couldn't perform.
+    //
+    // Counted, not `any()`: the gate below asks whether the
+    // local rules covered *every* declaring package, so it
+    // needs the denominator, not just "at least one".
+    let pkgs_with_sysreqs = queries
+        .iter()
+        .filter(|q| {
+            q.system_requirements
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .count();
+
+    if check.lookup_failed && local_check_incomplete(&check, pkgs_with_sysreqs) {
+        // The sysreqs API couldn't be reached/parsed for at least
+        // one package and the local-rules fallback found nothing
+        // missing (#148). Say the check was degraded rather than
+        // silently implying it passed.
+        eprintln!();
+        ui::warn_block(
+            "System dependency check degraded",
+            vec![
+                "The Posit sysreqs API could not be consulted (network or service issue); the vendored local rules were used instead.".to_string(),
+                "Packages with system-library requirements may fail to compile from source if the local rules missed something.".to_string(),
+            ],
+        );
+        eprintln!();
+    } else if check.unsupported_distro && local_check_incomplete(&check, pkgs_with_sysreqs) {
+        // The API declined this distro AND the vendored rules
+        // did not cover every declaring package. Only then was
+        // part of the check genuinely skipped: for the packages
+        // the local rules did resolve, an empty `missing` means
+        // every requirement is already installed.
+        eprintln!();
+        ui::warn_block(
+            &format!("System dependency check skipped on {distro}"),
+            vec![
+                "Posit's sysreqs API doesn't serve this distribution, and no vendored rule matched the declared SystemRequirements.".to_string(),
+                "Packages with system-library requirements may fail to compile from source.".to_string(),
+            ],
+        );
+        ui::hint(
+            "Install build prerequisites manually (e.g. libxml2-dev, libcurl-dev, libssl-dev) if source builds fail.",
+        );
+        eprintln!();
+    } else if check.missing.is_empty() && check.local_unresolved > 0 {
+        // The index fetch itself was fine, so neither flag
+        // above is set — but some packages took the local
+        // route anyway (Bioc always does, #202) and declared
+        // requirements no vendored rule matched. Saying
+        // nothing here would report a check that never
+        // happened as a check that passed.
+        eprintln!();
+        ui::warn_block(
+            &format!(
+                "System dependencies unverified for {} package(s)",
+                check.local_unresolved
+            ),
+            vec![
+                "They declare SystemRequirements that no vendored rule matched, and Posit's sysreqs API doesn't cover them (it is CRAN-only, so Bioconductor packages always take this path).".to_string(),
+                "They may fail to compile from source if a system library is missing.".to_string(),
+            ],
+        );
+        eprintln!();
+    } else if !check.missing.is_empty() {
+        let missing = &check.missing;
+        let all_pkgs: Vec<&str> = missing
+            .values()
+            .flat_map(|reqs| reqs.iter().map(|r| r.package.as_str()))
+            .collect::<std::collections::BTreeSet<&str>>()
+            .into_iter()
+            .collect();
+
+        eprintln!();
+        // Structured warning with a loud `⚠ WARN` header and one
+        // bullet per package → missing deps. The user's fix is
+        // delivered as a proper hint below, not an extra warn line.
+        let body: Vec<String> = missing
+            .iter()
+            .map(|(pkg_name, reqs)| {
+                let names: Vec<&str> = reqs.iter().map(|r| r.package.as_str()).collect();
+                format!("{pkg_name} needs: {}", names.join(", "))
+            })
+            .collect();
+        ui::warn_block(
+            &format!(
+                "Missing system dependencies for {} package(s)",
+                missing.len()
+            ),
+            body,
+        );
+        // Pick the platform's installer (returns None when sudo
+        // is needed but missing — reviewer-flagged regression
+        // in minimal containers). For the display hint, fall
+        // back to a manual command shape so the user still has
+        // an actionable line even when uvr can't run it.
+        let installer = pick_sysreqs_installer(&all_pkgs);
+        // The display hint is needed even when uvr can't run
+        // the install (no sudo, or no package manager it
+        // knows). Naming the packages and admitting uvr
+        // doesn't know the command beats naming a command
+        // that isn't installed (#226).
+        let install_cmd_display = match &installer {
+            Some((prog, args)) => format!("{} {}", prog, args.join(" ")),
+            None => match uvr_core::sysreqs::PackageManager::detect() {
+                Some(pm) => pm.install_command(&all_pkgs),
+                None => String::new(),
+            },
+        };
+        let install_hint = sysreqs_install_hint(&install_cmd_display, &all_pkgs);
+
+        let want_run = sysreqs_install_enabled();
+        match (want_run, installer) {
+            (true, None) => {
+                ui::warn(
+                    "--install-system-deps requested, but `sudo` is not on PATH and uvr is not running as root.",
+                );
+                // Same shape as the `(false, _)` arm below:
+                // the package-manager command alone is not a
+                // working recipe when a rule needs a repo
+                // enabled first (EPEL, crb), so print the
+                // setup commands here too rather than handing
+                // the user a line that fails when pasted.
+                for cmd in &check.pre_install {
+                    ui::hint(format!("First run: {}", cmd.command));
+                }
+                ui::hint(&install_hint);
+                for cmd in &check.post_install {
+                    ui::hint(format!("Then run: {}", cmd.command));
+                }
+                ui::hint("Or run uvr as root in this container.");
+            }
+            (true, Some((install_program, install_args))) => {
+                // Before consent, not after: the prompt below
+                // names only the package-manager command, but
+                // answering yes also authorises every
+                // pre_install/post_install command a rule
+                // carries. See `print_sysreqs_disclosure` for
+                // what it prints and why it prints it there.
+                print_sysreqs_disclosure(
+                    &check.pre_install,
+                    &install_cmd_display,
+                    &check.post_install,
+                );
+                if confirm_sysreqs_install(&install_cmd_display)? {
+                    // Refresh the package index first where the
+                    // manager needs it: fresh openSUSE/Arch
+                    // containers ship no synced metadata at all,
+                    // and the install would report "package not
+                    // found" for packages that exist. Best-effort
+                    // — a failed refresh still lets the install
+                    // try (it may have usable cached lists).
+                    //
+                    // Before the rules' own setup, not after:
+                    // `gdal.json` opens its Ubuntu pre_install
+                    // with `apt-get install -y
+                    // software-properties-common`, which needs
+                    // lists a fresh container doesn't have. The
+                    // rules re-refresh themselves where their own
+                    // repo additions require it (that same rule
+                    // ends with `apt-get update` after the PPA).
+                    run_sysreqs_refresh();
+                    // Setup next: several rules need a repo
+                    // enabled (EPEL, crb) before their packages
+                    // exist. Entries contain shell operators,
+                    // so they go through `sh -c`. A failed
+                    // setup step bails: the package install
+                    // below would fail anyway.
+                    //
+                    // No R bin dir, hence no `PATH` override
+                    // at all: nothing in a `pre_install` rule
+                    // needs R, and leaving `PATH` alone keeps
+                    // sudo's `secure_path` in force for these
+                    // root-run shell strings.
+                    run_rule_commands(&check.pre_install, "setup", None, true)?;
+                    // stderr, like the disclosure above: this
+                    // is the audit trail for what was just
+                    // consented to, not command output.
+                    ui::info_err(format!("Running: {install_cmd_display}"));
+                    let mut cmd = std::process::Command::new(&install_program);
+                    cmd.args(&install_args);
+                    if let Some(pm) = uvr_core::sysreqs::PackageManager::detect() {
+                        for (k, v) in pm.install_env() {
+                            cmd.env(k, v);
+                        }
+                    }
+                    let status = cmd
+                        .status()
+                        .with_context(|| format!("Failed to spawn {install_program}"))?;
+                    if !status.success() {
+                        anyhow::bail!(
+                            "System dependency install failed (exit {}). \
+                             Re-run `{install_cmd_display}` manually or \
+                             install the listed libraries before retrying `uvr sync`.",
+                            status.code().unwrap_or(-1)
+                        );
+                    }
+                    // Post-install runs after the packages
+                    // are already installed, so a failure
+                    // here (e.g. `R CMD javareconf` still
+                    // missing something) warns and continues
+                    // instead of failing an otherwise-
+                    // successful sync.
+                    run_rule_commands(&check.post_install, "post-install", r_bin_dir, false)?;
+                    ui::success("System dependencies installed.");
+                } else {
+                    ui::hint(&install_hint);
+                    ui::hint("Continuing — some packages may fail to compile without these.");
+                }
+            }
+            (false, _) => {
+                for cmd in &check.pre_install {
+                    ui::hint(format!("First run: {}", cmd.command));
+                }
+                ui::hint(&install_hint);
+                for cmd in &check.post_install {
+                    ui::hint(format!("Then run: {}", cmd.command));
+                }
+                ui::hint(
+                    "Or set --install-system-deps / UVR_INSTALL_SYSREQS=1 to let uvr run that for you.",
+                );
+                ui::hint("Continuing — some packages may fail to compile without these.");
+            }
+        }
+        eprintln!();
+    }
     Ok(())
 }
 
@@ -1974,8 +2085,7 @@ fn is_installed(pkg: &LockedPackage, library: &std::path::Path) -> bool {
     if !nested_source::provenance_matches(&library.join(&pkg.name), nested.as_ref()) {
         return false;
     }
-    let desc_path = library.join(&pkg.name).join("DESCRIPTION");
-    let Ok(content) = std::fs::read_to_string(&desc_path) else {
+    let Some(content) = read_installed_description(&pkg.name, library) else {
         return false;
     };
     let fields = uvr_core::dcf::parse_dcf_fields(&content);
@@ -1993,10 +2103,24 @@ fn version_matches(installed: &str, pkg: &LockedPackage) -> bool {
 
 /// Read the installed version of a package from its DESCRIPTION, or None if not installed.
 fn installed_version(name: &str, library: &std::path::Path) -> Option<String> {
-    let desc_path = library.join(name).join("DESCRIPTION");
-    let content = std::fs::read_to_string(&desc_path).ok()?;
+    let content = read_installed_description(name, library)?;
     let fields = uvr_core::dcf::parse_dcf_fields(&content);
     fields.get("Version").map(|v| v.trim().to_string())
+}
+
+/// Read a package's installed DESCRIPTION. Lossy, so a Latin-1 file still
+/// yields its ASCII fields instead of counting as not installed.
+fn read_installed_description(name: &str, library: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(library.join(name).join("DESCRIPTION")).ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Read `SystemRequirements` from a package's installed DESCRIPTION.
+#[cfg(target_os = "linux")]
+fn installed_system_requirements(name: &str, library: &std::path::Path) -> Option<String> {
+    uvr_core::dcf::parse_dcf_fields(&read_installed_description(name, library)?)
+        .remove("SystemRequirements")
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// Frozen sync checks the recorded resolution inputs without consulting live
@@ -2923,6 +3047,32 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn project_system_requirements_become_a_local_rules_query() {
+        let project = |toml: &str| Project {
+            root: PathBuf::from("/nonexistent"),
+            manifest: toml.parse().unwrap(),
+            manifest_source: uvr_core::project::ManifestSource::Toml,
+        };
+
+        let query = project_sysreq_query(&project(
+            "[project]\nname = \"terra\"\nsystem_requirements = \"GDAL, PROJ\"\n",
+        ))
+        .unwrap();
+        assert_eq!(query.name, "terra");
+        assert_eq!(query.system_requirements.as_deref(), Some("GDAL, PROJ"));
+        assert!(query.bioc, "the project name is no CRAN identity");
+
+        let query = project_sysreq_query(&project(
+            "[project]\nname = \"\"\nsystem_requirements = \"hdf5\"\n",
+        ))
+        .unwrap();
+        assert_eq!(query.name, "project");
+
+        assert!(project_sysreq_query(&project("[project]\nname = \"t\"\n")).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sysreqs_install_enabled_accepts_truthy_values() {
         for v in ["1", "true", "yes", "TRUE", "YES"] {
             with_sysreqs_env(Some(v), || {
@@ -3718,6 +3868,51 @@ mod tests {
             format!("Package: {name}\nVersion: {version}\n"),
         )
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn present_packages_take_system_requirements_from_the_installed_description() {
+        let tmp = tempfile::tempdir().unwrap();
+        let units = tmp.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        // Wrapped across lines like terra's, and Latin-1 elsewhere.
+        std::fs::write(
+            units.join("DESCRIPTION"),
+            b"Package: units\nVersion: 1.0-1\nAuthor: Ren\xe9\nSystemRequirements: udunits-2,\n    libxml2\n",
+        )
+        .unwrap();
+        fake_installed_pkg(tmp.path(), "cli", "3.6.5");
+
+        // A blank lockfile value falls back to the DESCRIPTION.
+        let mut units_pkg = locked_pkg("units", "1.0-1", "");
+        units_pkg.system_requirements = Some("  ".into());
+        let cli_pkg = locked_pkg("cli", "3.6.5", "");
+        let mut declared = locked_pkg("xml2", "1.4.0", "");
+        declared.system_requirements = Some("libxml2".into());
+        let mut bioc = locked_pkg("Rhtslib", "3.4.0", "");
+        bioc.source = PackageSource::Bioconductor;
+
+        let queries = present_sysreq_queries(&[&units_pkg, &cli_pkg, &declared, &bioc], tmp.path());
+        let by_name = |n: &str| queries.iter().find(|q| q.name == n).unwrap();
+
+        let units_req = by_name("units").system_requirements.as_deref().unwrap();
+        assert!(units_req.contains("udunits-2") && units_req.contains("libxml2"));
+        assert!(!by_name("units").bioc);
+        // The Latin-1 byte does not hide the installed version either.
+        assert_eq!(
+            installed_version("units", tmp.path()).as_deref(),
+            Some("1.0-1")
+        );
+        // No SystemRequirements field at all.
+        assert_eq!(by_name("cli").system_requirements, None);
+        // The lockfile value wins; xml2 is not even in the library.
+        assert_eq!(
+            by_name("xml2").system_requirements.as_deref(),
+            Some("libxml2")
+        );
+        assert!(by_name("Rhtslib").bioc);
+        assert_eq!(by_name("Rhtslib").system_requirements, None);
     }
 
     fn lockfile_with(names: &[&str]) -> Lockfile {

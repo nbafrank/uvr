@@ -878,8 +878,7 @@ fn apply_index(
             continue;
         };
         if !entry.packages.is_empty() {
-            out.resolved
-                .insert(pkg.name.clone(), entry.packages.clone());
+            merge_reqs(&mut out.resolved, &pkg.name, entry.packages.iter().cloned());
         }
         let missing = filter_with_overrides(out, &entry.packages, distro, overrides);
         if !missing.is_empty() {
@@ -897,8 +896,24 @@ fn apply_index(
             for cmd in &entry.post_install {
                 push_setup_command(&mut out.post_install, cmd, CommandSource::PositApi);
             }
-            out.missing
-                .insert(pkg.name.clone(), missing.into_iter().cloned().collect());
+            merge_reqs(&mut out.missing, &pkg.name, missing.into_iter().cloned());
+        }
+    }
+}
+
+/// Add `reqs` to `name`'s entry in `map`, skipping packages already listed.
+/// Two queries can share a name, such as the project's own query and a
+/// locked package of the same name, and the second must not replace the
+/// first.
+fn merge_reqs(
+    map: &mut HashMap<String, Vec<SysReq>>,
+    name: &str,
+    reqs: impl IntoIterator<Item = SysReq>,
+) {
+    let entry = map.entry(name.to_string()).or_default();
+    for req in reqs {
+        if !entry.iter().any(|r| r.package == req.package) {
+            entry.push(req);
         }
     }
 }
@@ -935,7 +950,7 @@ fn check_pkg_local(
     // Past this point the local rules produced a real answer for this
     // package, whether or not anything turns out to be missing.
     out.local_resolved += 1;
-    out.resolved.insert(pkg.name.clone(), resolved.clone());
+    merge_reqs(&mut out.resolved, &pkg.name, resolved.iter().cloned());
     let missing = filter_with_overrides(out, &resolved, distro, overrides);
     if !missing.is_empty() {
         // Setup commands only matter when something is actually missing —
@@ -946,8 +961,7 @@ fn check_pkg_local(
         for cmd in &local.post_install {
             push_setup_command(&mut out.post_install, cmd, CommandSource::Vendored);
         }
-        out.missing
-            .insert(pkg.name.clone(), missing.into_iter().cloned().collect());
+        merge_reqs(&mut out.missing, &pkg.name, missing.into_iter().cloned());
     }
 }
 
@@ -1761,6 +1775,38 @@ printf 'deinstall ok config-files\\tremoved-pkg\\tvirtual-removed\\n'\n";
             out.local_resolved, 0,
             "a package absent from the index must not fall back to local rules"
         );
+    }
+
+    #[test]
+    fn queries_sharing_a_name_combine_their_requirements() {
+        // The project's own query is named after the project, which can
+        // match a locked package. Both requirement sets must survive.
+        let mut out = SysReqsCheck::default();
+        let packages = vec![
+            PackageSysReqQuery {
+                name: "units".to_string(),
+                system_requirements: Some("udunits-2".to_string()),
+                bioc: true,
+            },
+            PackageSysReqQuery {
+                name: "units".to_string(),
+                system_requirements: Some("libxml2".to_string()),
+                bioc: true,
+            },
+        ];
+        apply_index(
+            &mut out,
+            &packages,
+            None,
+            "ubuntu-22.04",
+            &crate::sysreqs_overrides::Overrides::default(),
+        );
+        let mut names: Vec<&str> = out.resolved["units"]
+            .iter()
+            .map(|r| r.package.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["libudunits2-dev", "libxml2-dev"]);
     }
 
     #[test]

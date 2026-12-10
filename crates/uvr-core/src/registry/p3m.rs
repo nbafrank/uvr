@@ -65,19 +65,16 @@ impl P3MBinaryIndex {
         let cran_fut = fetch_repo_index(client, r_minor, &info, cran);
         let bioc_fut = async {
             match bioc_release {
-                // BLOCK fix: Bioconductor doesn't serve Linux binaries — its
-                // /packages/<release>/bioc/src/contrib/PACKAGES.gz is the
-                // SOURCE index. Without this guard, Linux projects with Bioc
-                // deps would register source tarball URLs in the binary index,
-                // and `install_binary_package` would extract a source tree
-                // (R/, src/, no libs/*.so) into the library — silently broken
-                // installs that fail at `library()` time.
-                Some(release) if !info.is_linux => {
-                    fetch_repo_index(client, r_minor, &info, P3MRepo::Bioc(release))
-                        .await
-                        .ok()
-                }
-                _ => None,
+                // On Linux this is P3M's Bioconductor mirror, not
+                // bioconductor.org, whose Linux index is source only. P3M
+                // builds the current release for the same repos it builds
+                // CRAN for; for an older release or an unbuilt package it
+                // serves source at the binary URL, which sync detects from
+                // the missing `Built:` field and compiles (#225).
+                Some(release) => fetch_repo_index(client, r_minor, &info, P3MRepo::Bioc(release))
+                    .await
+                    .ok(),
+                None => None,
             }
         };
         let (cran_result, bioc_result) = tokio::join!(cran_fut, bioc_fut);
@@ -119,8 +116,9 @@ impl P3MBinaryIndex {
 
 /// Which binary repo to query. Each has a different URL prefix.
 ///
-/// CRAN binaries come from P3M (Posit Package Manager).
-/// Bioc binaries come directly from bioconductor.org — P3M does not mirror them.
+/// CRAN binaries come from P3M (Posit Package Manager). Bioc binaries come
+/// from bioconductor.org on macOS and Windows, and from P3M's Bioconductor
+/// mirror on Linux, the only place that builds Linux binaries for Bioc.
 #[derive(Clone, Copy)]
 enum P3MRepo<'a> {
     Cran(&'a str), // snapshot: "latest" or a date (e.g. "2024-01-01")
@@ -140,9 +138,17 @@ impl<'a> P3MRepo<'a> {
                 }
                 None => format!("https://packagemanager.posit.co/cran/{snapshot}"),
             },
-            P3MRepo::Bioc(release) => {
-                format!("https://bioconductor.org/packages/{release}/bioc")
-            }
+            // P3M's Bioconductor mirror routes binaries the same way as its
+            // CRAN repo: `__linux__/<codename>` plus an R-shaped User-Agent.
+            // It has no dated snapshots per release, so `latest` it is; a
+            // lock pinned to an older patch version simply misses the index
+            // and installs from bioconductor.org source.
+            P3MRepo::Bioc(release) => match &info.linux_codename {
+                Some(codename) => format!(
+                    "https://packagemanager.posit.co/bioconductor/__linux__/{codename}/latest/packages/{release}/bioc"
+                ),
+                None => format!("https://bioconductor.org/packages/{release}/bioc"),
+            },
         }
     }
     fn cache_tag(&self) -> String {
@@ -365,9 +371,8 @@ fn platform_info(
             user_agent: None,
         }),
         Platform::LinuxX86_64 | Platform::LinuxArm64 => {
-            // PPM Linux only — Bioc binary support comes via Bioconductor's
-            // own server, which doesn't serve Linux binaries today; Bioc on
-            // Linux falls back to source as before.
+            // The same codename serves both P3M's CRAN repo and its
+            // Bioconductor mirror.
             let codename: String = match live_repo {
                 Some(live) => live.clone()?,
                 None => ppm_linux_repo(posit_distro_slug?)?.to_string(),
@@ -608,6 +613,25 @@ Version: 1.1.4
         let url = index.binary_url("edgeR", "4.6.3").unwrap();
         assert!(url.contains("bioconductor.org/packages/3.21/bioc/bin"));
         assert!(url.contains("edgeR_4.6.3.tgz"));
+    }
+
+    #[test]
+    fn parse_index_bioc_on_linux_uses_the_p3m_mirror() {
+        // bioconductor.org has no Linux binaries; P3M's Bioconductor mirror
+        // builds them under the same `__linux__/<codename>` routing as CRAN.
+        let text = "Package: S4Vectors\nVersion: 0.52.1\n\n";
+        let info = linux_info("jammy");
+        let index = parse_index(text, "4.6", &info, &P3MRepo::Bioc("3.24"));
+        assert_eq!(
+            index.binary_url("S4Vectors", "0.52.1"),
+            Some(
+                "https://packagemanager.posit.co/bioconductor/__linux__/jammy/latest/packages/3.24/bioc/src/contrib/S4Vectors_0.52.1.tar.gz"
+            )
+        );
+        assert_eq!(
+            index_url(&P3MRepo::Bioc("3.24"), &info, "4.6"),
+            "https://packagemanager.posit.co/bioconductor/__linux__/jammy/latest/packages/3.24/bioc/src/contrib/PACKAGES.gz"
+        );
     }
 
     #[test]
