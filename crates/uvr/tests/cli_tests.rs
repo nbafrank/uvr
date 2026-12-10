@@ -3941,3 +3941,58 @@ fn test_sysdeps_outside_a_project_fails() {
         .assert()
         .failure();
 }
+
+// ─── sync: system deps of installed packages ─────────────────────
+
+/// A project whose only locked package, a Bioconductor one, is already in
+/// the library and declares a requirement no vendored rule matches.
+/// Bioconductor takes the local-rules route, so the check needs no network.
+#[cfg(target_os = "linux")]
+fn project_with_installed_bioc_package() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("uvr.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    fs::write(
+        dir.path().join("uvr.lock"),
+        "[r]\nversion = \"*\"\n\n[[package]]\nname = \"fakebioc\"\n\
+         version = \"1.0.0\"\nsource = \"bioconductor\"\n",
+    )
+    .unwrap();
+    let pkg = dir.path().join(".uvr").join("library").join("fakebioc");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("DESCRIPTION"),
+        "Package: fakebioc\nVersion: 1.0.0\nSystemRequirements: uvr-test-unmatched-lib\n",
+    )
+    .unwrap();
+    dir
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_sync_checks_installed_packages_only_with_install_system_deps() {
+    if uvr_core::sysreqs::detect_linux_distro().is_none() {
+        eprintln!("skipping: unidentified Linux distribution");
+        return;
+    }
+    let dir = project_with_installed_bioc_package();
+    let unverified = "System dependencies unverified for 1 package(s)";
+
+    uvr_cmd()
+        .args(["sync"])
+        .env("UVR_NO_COMPANION", "1")
+        .env_remove("UVR_INSTALL_SYSREQS")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Everything is up to date"))
+        .stderr(predicate::str::contains(unverified).not());
+
+    uvr_cmd()
+        .args(["sync", "--install-system-deps"])
+        .env("UVR_NO_COMPANION", "1")
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Everything is up to date"))
+        .stderr(predicate::str::contains(unverified));
+}
