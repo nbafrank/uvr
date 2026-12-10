@@ -166,6 +166,33 @@ fn test_run_outside_project_uses_system_r() {
     );
 }
 
+// `Rscript` is a compiled program that starts the R its build baked in
+// (`/Library/Frameworks/R.framework` on macOS, `/opt/R/<version>` in older
+// Linux builds) unless `RHOME` says otherwise, so in an R that uvr installed
+// it failed with "Rscript execution error: No such file or directory". That
+// is how package configure scripts call it, as `${R_HOME}/bin/Rscript`.
+#[test]
+fn test_run_child_rscript_finds_its_r() {
+    if !have_r() {
+        eprintln!("skipping: no R on PATH");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("child.R"),
+        "out <- system2(file.path(R.home(\"bin\"), \"Rscript\"),\n\
+         c(\"-e\", shQuote(\"cat('child ok')\")), stdout = TRUE, stderr = TRUE)\n\
+         cat(out, sep = \"\\n\")\n",
+    )
+    .unwrap();
+    uvr_cmd()
+        .args(["run", "child.R"])
+        .current_dir(dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("child ok"));
+}
+
 #[test]
 fn test_r_use_updates_manifest() {
     let dir = init_project("r-version-test");
@@ -724,6 +751,36 @@ fn test_sync_installs_a_path_package_from_its_directory() {
         .assert()
         .success()
         .stdout(predicate::str::contains("edited"));
+}
+
+// Rhdf5lib and other biocmake packages run `${R_HOME}/bin/Rscript` from
+// their configure script; in an R uvr relocated that `Rscript` looked for its
+// build-time R and failed, so the install did too.
+#[cfg(unix)]
+#[test]
+fn test_sync_configure_script_can_run_rscript() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_r() {
+        eprintln!("skipping: no R on PATH");
+        return;
+    }
+    let dir = project_with_sibling_package();
+    let configure = dir.path().join("tiny-checkout/configure");
+    fs::write(
+        &configure,
+        "#!/bin/sh\n\"${R_HOME}/bin/Rscript\" -e 'cat(\"Rscript ran\\n\")' || exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&configure, fs::Permissions::from_mode(0o755)).unwrap();
+    let proj = dir.path().join("proj");
+    write_local_lock(&proj, "../tiny-checkout");
+
+    uvr_cmd()
+        .args(["sync"])
+        .current_dir(&proj)
+        .assert()
+        .success();
+    assert!(proj.join(".uvr/library/tinypkg/Meta/package.rds").exists());
 }
 
 #[test]

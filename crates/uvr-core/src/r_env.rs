@@ -16,6 +16,33 @@ pub const PATH_SEP: &str = if cfg!(target_os = "windows") {
     ":"
 };
 
+/// `R_HOME` of the R at `r_binary` (`<prefix>/bin/R`), when its layout says
+/// so without running it: `<prefix>/lib/R` on Linux and in Debian-style
+/// installs, `<prefix>` itself in uvr's macOS layout. `None` when neither
+/// fits, such as for a symlink into a framework, or on Windows.
+///
+/// It is exported as `RHOME` because `Rscript` is a compiled program that
+/// starts `<R_HOME>/bin/R` from the R_HOME baked in at build time unless
+/// `RHOME` says otherwise. Builds uvr relocates bake in `/opt/R/<version>`
+/// (older Linux builds) or `/Library/Frameworks/R.framework` (macOS), so
+/// without it `Rscript` fails with "Rscript execution error: No such file
+/// or directory", including when a package's configure script runs
+/// `${R_HOME}/bin/Rscript` during `R CMD INSTALL`.
+pub fn r_home_for_binary(r_binary: &Path) -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        return None;
+    }
+    let prefix = r_binary.parent()?.parent()?;
+    let lib_r = prefix.join("lib").join("R");
+    if lib_r.join("bin").join("R").is_file() {
+        return Some(lib_r);
+    }
+    if prefix.join("bin").join("R").is_file() && prefix.join("etc").join("Renviron").is_file() {
+        return Some(prefix.to_path_buf());
+    }
+    None
+}
+
 /// A resolved, isolated R environment.
 ///
 /// Construct it directly — every input is explicit so the result is a pure
@@ -177,6 +204,12 @@ impl REnv {
             vars.extend(crate::r_version::openmp::site_profile_env(profile));
         }
 
+        // `Rscript` finds R through `RHOME`, not `R_HOME`; see
+        // [`r_home_for_binary`].
+        if let Some(home) = r_home_for_binary(&self.r_binary) {
+            vars.push(("RHOME", home.to_string_lossy().into_owned()));
+        }
+
         vars
     }
 }
@@ -213,6 +246,63 @@ mod tests {
             extra_libs: None,
             site_profile: None,
         }
+    }
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn r_home_follows_the_install_layout() {
+        // Linux portable builds and Debian-style installs: <prefix>/lib/R.
+        let linux = tempfile::tempdir().unwrap();
+        touch(&linux.path().join("bin/R"));
+        touch(&linux.path().join("lib/R/bin/R"));
+        assert_eq!(
+            r_home_for_binary(&linux.path().join("bin/R")),
+            Some(linux.path().join("lib/R"))
+        );
+
+        // uvr's macOS layout: the prefix is R_HOME itself.
+        let macos = tempfile::tempdir().unwrap();
+        touch(&macos.path().join("bin/R"));
+        touch(&macos.path().join("etc/Renviron"));
+        assert_eq!(
+            r_home_for_binary(&macos.path().join("bin/R")),
+            Some(macos.path().to_path_buf())
+        );
+
+        // Neither layout, e.g. /usr/local/bin/R symlinked into a framework:
+        // leave RHOME alone rather than guess.
+        let other = tempfile::tempdir().unwrap();
+        touch(&other.path().join("bin/R"));
+        assert_eq!(r_home_for_binary(&other.path().join("bin/R")), None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn vars_export_rhome_for_a_recognised_r() {
+        let _env = crate::env_vars::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("bin/R"));
+        touch(&dir.path().join("lib/R/bin/R"));
+        let env = REnv {
+            r_binary: dir.path().join("bin/R"),
+            ..renv()
+        };
+        let rhome = env
+            .vars()
+            .into_iter()
+            .find(|(k, _)| *k == "RHOME")
+            .map(|(_, v)| v);
+        assert_eq!(
+            rhome,
+            Some(dir.path().join("lib/R").to_string_lossy().into_owned())
+        );
+        // An R whose home can't be told from its layout gets none.
+        assert!(!renv().vars().iter().any(|(k, _)| *k == "RHOME"));
     }
 
     #[test]

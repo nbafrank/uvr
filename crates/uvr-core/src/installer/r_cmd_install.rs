@@ -392,6 +392,13 @@ impl RCmdInstall {
         // holds load-bearing TZ / locale settings.)
         cmd.env("R_PROFILE_USER", crate::env_vars::r_profile_user());
 
+        // Configure scripts run `${R_HOME}/bin/Rscript` (Rhdf5lib, and any
+        // package using biocmake), which finds R through `RHOME` rather than
+        // the build-time path baked into it.
+        if let Some(home) = crate::r_env::r_home_for_binary(Path::new(&self.r_binary)) {
+            cmd.env("RHOME", home);
+        }
+
         // Package build scripts are third-party code; they get no
         // repository credentials (#185).
         for (key, _) in std::env::vars_os() {
