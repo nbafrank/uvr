@@ -193,6 +193,13 @@ Pure tracking section — fixes and small features land here between tags.
   repository is private", even for public ones. Locking and syncing now
   report the rate limit, when it resets, and how to raise it: set
   `GITHUB_PAT`, such as with `export GITHUB_PAT=$(gh auth token)`.
+- **A package whose installed DESCRIPTION isn't UTF-8 counts as installed**
+  (#350). `uvr sync` read DESCRIPTION as UTF-8 to tell whether a locked
+  package was already in the library, so a Latin-1 one failed the read and
+  the package was reinstalled on every sync. It is now read with a lossy
+  decode, like the rest of the DESCRIPTION parsing.
+- **The README is short, and the full documentation lives in
+  [`docs/guide.md`](docs/guide.md)** (#353).
 
 ## v0.4.8 (2026-10-22)
 
