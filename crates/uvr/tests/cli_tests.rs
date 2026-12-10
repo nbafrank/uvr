@@ -2667,6 +2667,64 @@ echo "AFTER_VENV venv=${VIRTUAL_ENV:-unset}"
     );
 }
 
+// POSIX shells only: on Windows `bash` can be the WSL launcher with no distro.
+#[cfg(unix)]
+#[test]
+fn test_uvr_deactivate_keeps_a_venv_activated_after_uvr() {
+    // A venv activated *after* uvr defines its own `deactivate` over uvr's
+    // alias. uvr_deactivate used to remove it anyway, leaving the venv
+    // active with no way out. Python's activate script does exactly this:
+    // define `deactivate`, then call `deactivate nondestructive`.
+    if !have_r() {
+        eprintln!("skipping: no R on PATH");
+        return;
+    }
+    let dir = init_project("venvafter");
+    let out = uvr_cmd()
+        .args(["activate", "--emit", "sh"])
+        .current_dir(dir.path())
+        .assert()
+        .success();
+    let script = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    fs::write(dir.path().join("emitted.sh"), &script).unwrap();
+    fs::write(
+        dir.path().join("drive.sh"),
+        r#". ./emitted.sh
+deactivate() {
+    if [ "${1-}" != nondestructive ]; then echo "VENV-RAN"; unset VIRTUAL_ENV; unset -f deactivate; fi
+}
+deactivate nondestructive
+VIRTUAL_ENV=/fake/venv; export VIRTUAL_ENV
+uvr_deactivate
+echo "AFTER_UVR libs=${R_LIBS_USER:-unset} venv=${VIRTUAL_ENV:-unset}"
+deactivate
+echo "AFTER_VENV venv=${VIRTUAL_ENV:-unset}"
+"#,
+    )
+    .unwrap();
+
+    // `sh` is dash on Debian/Ubuntu (no `typeset -f`), bash elsewhere.
+    for shell in ["sh", "bash", "zsh"] {
+        let Ok(res) = std::process::Command::new(shell)
+            .arg("./drive.sh")
+            .current_dir(dir.path())
+            .output()
+        else {
+            continue; // shell not installed
+        };
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            stdout.contains("AFTER_UVR libs=unset venv=/fake/venv"),
+            "{shell}: uvr_deactivate did not restore the shell, or touched the venv:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("VENV-RAN") && stdout.contains("AFTER_VENV venv=unset"),
+            "{shell}: uvr_deactivate removed the venv's deactivate:\n{stdout}{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
 #[test]
 fn test_activate_emit_every_shell_succeeds() {
     if !have_r() {
