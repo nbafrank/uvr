@@ -162,6 +162,13 @@ Pure tracking section — fixes and small features land here between tags.
   the venv active with no way to leave it. uvr now removes `deactivate` only
   while it is still uvr's (bash, zsh, fish and PowerShell check the function;
   in dash, a changed `VIRTUAL_ENV` shows that a venv took the name).
+- **Bioconductor packages install as binaries on Linux.** `uvr sync` built
+  every Bioconductor package from source on Linux, because bioconductor.org
+  has no Linux binaries. Posit Package Manager's Bioconductor mirror does,
+  for the same distros as its CRAN repo, so sync now asks it first. On Ubuntu
+  24.04 with R 4.6, `S4Vectors` and its dependencies install as binaries with
+  no compiler present. Packages that the mirror hasn't built, such as those
+  of older Bioconductor releases, still build from source as before.
 
 ## v0.4.8 (2026-10-22)
 
