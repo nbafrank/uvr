@@ -156,6 +156,12 @@ Pure tracking section — fixes and small features land here between tags.
   `1.0.8.3`. Versions now sort and match as R orders them
   (`1.0.8 < 1.0.8.3 < 1.0.9`), and a four-part floor such as `>= 1.6.9.27` no
   longer admits 1.6.9.
+- **`uvr_deactivate` keeps a venv's `deactivate`** (v0.4.8 known issue). When
+  a Python venv was activated after uvr, the venv defined its own
+  `deactivate` over uvr's alias, and `uvr_deactivate` then removed it, leaving
+  the venv active with no way to leave it. uvr now removes `deactivate` only
+  while it is still uvr's (bash, zsh, fish and PowerShell check the function;
+  in dash, a changed `VIRTUAL_ENV` shows that a venv took the name).
 
 ## v0.4.8 (2026-10-22)
 
