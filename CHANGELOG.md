@@ -7,6 +7,36 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+## v0.4.9 (2026-12-10)
+
+Bioconductor packages install as binaries on Linux, from Posit Package
+Manager's Bioconductor mirror. `uvr sysdeps` reports a project's system
+dependencies without syncing, and `uvr sync --install-system-deps` now also
+covers packages already in the library and the project's own
+`[project] system_requirements`. `uvr add ../mypkg` depends on a package you
+develop next to the project, `uvr cache dir/size/prune` and `uvr r dir/find`
+manage the cache and R installs, and Linux attaches cached packages with
+hardlinks. The README is now a short overview; the full guide lives in
+`docs/guide.md`.
+
+Three reviews ran before this tag. They found that `Rscript` failed inside an
+R that uvr installed, which also broke source builds whose configure script
+calls it; that the execute-bit fix did not reach packages already in the
+cache; that `uvr sysdeps` gave a clean result on distros Posit's API does not
+serve; and that `uvr cache prune` could delete a user's own `.sha256` files.
+All are fixed here.
+
+Changes that may need action:
+- **A `uvr.lock` written by v0.4.8's `uvr lock -P` with four-part versions**
+  can hold a damaged version such as `1.18.6-4.4.1` (#342). Run `uvr lock`
+  once to repair it.
+- **Binary packages download once more on macOS and Linux** after upgrading,
+  because the package cache key changed. `uvr cache clean` frees the old
+  entries.
+- **With `--install-system-deps`**, a sync with nothing to install now still
+  checks, and may install, system libraries for packages already in the
+  library.
+
 - **`uvr sync --install-system-deps` also covers packages already in the
   library.** The check looked only at packages being installed, so a library
   shared between containers (or restored from a cache) kept its R packages
