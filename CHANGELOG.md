@@ -147,6 +147,11 @@ Pure tracking section — fixes and small features land here between tags.
   now query `dpkg-query` for installed packages and their `Provides:` fields
   (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
   entries, eliminating false missing-package warnings.
+- **A spent GitHub rate limit says so.** GitHub answers a spent limit with
+  HTTP 403, and uvr reported it as a refusal, advising a token "if the
+  repository is private", even for public ones. Locking and syncing now
+  report the rate limit, when it resets, and how to raise it: set
+  `GITHUB_PAT`, such as with `export GITHUB_PAT=$(gh auth token)`.
 
 ## v0.4.8 (2026-10-22)
 

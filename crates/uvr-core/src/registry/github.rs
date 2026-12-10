@@ -165,6 +165,11 @@ pub async fn resolve_github_package_with_remote_entries_at_commit_bound(
         .get(&desc_url)
         .header("User-Agent", concat!("uvr/", env!("CARGO_PKG_VERSION")));
     let desc_resp = GitHost::GitHub.send(desc_req).await?;
+    if let Some(err) =
+        GitHost::GitHub.rate_limit_error(desc_resp.status(), desc_resp.headers(), &desc_url)
+    {
+        return Err(err);
+    }
     if !desc_resp.status().is_success() {
         return Err(UvrError::Other(match subdirectory {
             Some(sub) => format!(
@@ -394,6 +399,9 @@ pub async fn fetch_commit_sha(
     let resp = GitHost::GitHub.send(req).await?;
 
     let status = resp.status();
+    if let Some(err) = GitHost::GitHub.rate_limit_error(status, resp.headers(), &url) {
+        return Err(err);
+    }
     if !status.is_success() {
         let advice = match status.as_u16() {
             401 | 403 => format!("; {}", GitHost::GitHub.denied_advice()),
@@ -1074,6 +1082,56 @@ Remotes: github::user/a@v1.0.0,
             "{err}"
         );
         assert!(!err.contains("wrong-tok"), "{err}");
+    }
+
+    // A spent anonymous rate limit says so and names GITHUB_PAT, both when
+    // locking (the commit API) and when syncing (the tarball API), instead
+    // of suggesting that the public repository is private.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a_spent_rate_limit_says_so() {
+        use crate::auth::{test_path, test_response, GitEnv};
+
+        let _env = GitEnv::new(&[]);
+        let rt = current_thread();
+        let limited = "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1\r\n";
+        let (_, _, _) = fake_github(move |head, codeload| {
+            let path = test_path(head);
+            if path.starts_with("/repos/owner/privpkg/commits/limited")
+                || path.starts_with("/repos/owner/privpkg/tarball/")
+            {
+                test_response("403 rate limit exceeded", limited, b"")
+            } else {
+                github_route(path, codeload)
+            }
+        });
+        let client = reqwest::Client::new();
+
+        let err = rt
+            .block_on(resolve_github_package(
+                &client, "owner", "privpkg", "limited",
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("anonymous requests (60 an hour) is used up"),
+            "{err}"
+        );
+        assert!(err.contains("resets within a minute"), "{err}");
+        assert!(err.contains("GITHUB_PAT"), "{err}");
+        assert!(!err.contains("private"), "{err}");
+
+        let info = rt
+            .block_on(resolve_github_package(&client, "owner", "privpkg", "main"))
+            .expect("the commit API is not limited for this ref");
+        let err = crate::installer::download::test_download(&rt, &info)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("anonymous requests (60 an hour) is used up"),
+            "{err}"
+        );
+        assert!(!err.contains("private"), "{err}");
     }
 
     /// GitHub's answer to a token that it refuses, as github.com gives it:
