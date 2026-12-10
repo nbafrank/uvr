@@ -16,7 +16,7 @@ Install wall time (empty library, index caches warm). All tools use P3M as CRAN 
 | tidyverse | 100      | **0.57s**  | 0.81s  | 14.92s             |
 <!-- BENCH:END -->
 
-_uvr pre-resolves dependencies into a lockfile; only `uvr sync` is timed. See [Benchmarks](docs/guide.md#benchmarks) to reproduce._
+_uvr pre-resolves dependencies into a lockfile; only `uvr sync` is timed. See [Benchmarks](docs/benchmarks.md) to reproduce._
 
 ## Highlights
 
@@ -59,11 +59,11 @@ Update uvr to the latest release:
 uvr upgrade
 ```
 
-See the [guide](docs/guide.md#installation) for manual downloads, the Arch Linux (AUR) packages, and building from source.
+See [Installation](docs/getting-started/installation.md) for manual downloads, the Arch Linux (AUR) packages, and building from source.
 
 ## Documentation
 
-The [uvr guide](docs/guide.md) covers every command and configuration option. The project website is at [nbafrank.github.io/uvr](https://nbafrank.github.io/uvr/).
+The [uvr documentation](https://nbafrank.github.io/uvr/docs/) covers every command, setting and environment variable. Its sources are in [`docs/`](docs/index.md).
 
 Additionally, the command line reference documentation can be viewed with `uvr help`.
 
@@ -86,7 +86,7 @@ $ uvr run analysis.R
 $ uvr tree
 ```
 
-See the [project layout](docs/guide.md#project-layout) and the [`uvr.toml` reference](docs/guide.md#uvrtoml) to get started.
+See the [projects guide](docs/concepts/projects.md) and the [`uvr.toml` reference](docs/reference/settings.md) to get started.
 
 ### Scripts
 
@@ -100,7 +100,7 @@ v Installed 2 package(s) in 1.75s
 You are epic!
 ```
 
-See the [standalone scripts](docs/guide.md#standalone-scripts) section of the guide.
+See [Running scripts](docs/guides/scripts.md).
 
 ### R versions
 
@@ -113,7 +113,7 @@ $ uvr r use ">=4.3.0"   # constraint in uvr.toml
 $ uvr r pin 4.4.2       # exact version in .r-version
 ```
 
-See [R version management](docs/guide.md#r-version-management).
+See [R versions](docs/concepts/r-versions.md).
 
 ### The R companion package
 
@@ -136,7 +136,7 @@ $ uvr import --lock          # renv.lock -> uvr.toml + uvr.lock, then install
 $ uvr export -o renv.lock    # uvr.lock -> renv.lock
 ```
 
-See the [command reference](docs/guide.md#commands).
+See [Migrating from renv](docs/guides/migrating-from-renv.md).
 
 ## Contributing
 
@@ -146,11 +146,11 @@ Bug reports, feature requests and pull requests are welcome on the [issue tracke
 
 ### How does uvr compare to renv, pak, rv and rig?
 
-uvr combines what those tools do separately (lockfiles, fast binary installs, R version management) in one tool with one config file. See the [rationale and feature matrix](docs/guide.md#rationale).
+uvr combines what those tools do separately (lockfiles, fast binary installs, R version management) in one tool with one config file. See the [rationale and feature matrix](docs/rationale.md).
 
 ### What platforms does uvr support?
 
-macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64, glibc 2.34+ or musl) and Windows x86-64. See [platform support](docs/guide.md#platform-support).
+macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64, glibc 2.34+ or musl) and Windows x86-64. See [platform support](docs/reference/platforms.md).
 
 ### Does uvr need admin rights?
 
