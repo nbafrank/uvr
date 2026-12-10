@@ -248,6 +248,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "").unwrap();
