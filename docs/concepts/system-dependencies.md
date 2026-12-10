@@ -29,4 +29,10 @@ the commands itself, showing each one and where it came from before
 anything executes as root. Requirements are resolved from the
 [r-system-requirements](https://github.com/rstudio/r-system-requirements)
 rules vendored into uvr, cross-checked against Posit's sysreqs API when
-reachable.
+reachable. With the flag, packages already in the library are checked too,
+so a fresh container that mounts an existing library gets the system
+libraries those packages load.
+
+A package project's own `SystemRequirements` are included too: set
+`system_requirements` under `[project]` in `uvr.toml`, or let `uvr init` copy
+it from DESCRIPTION. A project without `uvr.toml` reads it from DESCRIPTION.

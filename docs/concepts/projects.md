@@ -30,6 +30,11 @@ mypkg = { path = "../mypkg" }
 testthat = "*"
 ```
 
+`system_requirements` (optional, under `[project]`) lists the project's own
+system libraries in the format of a DESCRIPTION `SystemRequirements` field,
+for example `system_requirements = "GDAL (>= 2.2.3), PROJ, GEOS"`. See
+[System dependencies](system-dependencies.md).
+
 `r_version` takes a requirement (`">=4.3.0"`, `"^4.5"`, `"==4.5.3"`) or a bare
 version, which pins R like `.r-version` does: `"4.5.3"` selects exactly R
 4.5.3, and `"4.5"` selects the newest installed 4.5.x.
