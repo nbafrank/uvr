@@ -156,6 +156,33 @@ Pure tracking section — fixes and small features land here between tags.
   now query `dpkg-query` for installed packages and their `Provides:` fields
   (matching `rpm -q --whatprovides`) and ignore deinstalled/config-files
   entries, eliminating false missing-package warnings.
+- **Four-part versions sort in R's order** (v0.4.8 known issue). uvr stores
+  `1.0.8.3` as `1.0.8-4.3`, and semver puts that below `1.0.8`. Once old CRAN
+  releases were loaded (lowest resolution, overrides, upper bounds), both were
+  candidates, so `Rcpp >= 1.1.0` under `--resolution lowest-direct` locked
+  1.1.0.8 instead of 1.1.0, and `> 1.1.0` skipped 1.1.0.8 and 1.1.1 and locked
+  1.1.1-1.1. Loading history also dropped a `1.0.8` that sat below a current
+  `1.0.8.3`. Versions now sort and match as R orders them
+  (`1.0.8 < 1.0.8.3 < 1.0.9`), and a four-part floor such as `>= 1.6.9.27` no
+  longer admits 1.6.9.
+- **`uvr_deactivate` keeps a venv's `deactivate`** (v0.4.8 known issue). When
+  a Python venv was activated after uvr, the venv defined its own
+  `deactivate` over uvr's alias, and `uvr_deactivate` then removed it, leaving
+  the venv active with no way to leave it. uvr now removes `deactivate` only
+  while it is still uvr's (bash, zsh, fish and PowerShell check the function;
+  in dash, a changed `VIRTUAL_ENV` shows that a venv took the name).
+- **Bioconductor packages install as binaries on Linux.** `uvr sync` built
+  every Bioconductor package from source on Linux, because bioconductor.org
+  has no Linux binaries. Posit Package Manager's Bioconductor mirror does,
+  for the same distros as its CRAN repo, so sync now asks it first. On Ubuntu
+  24.04 with R 4.6, `S4Vectors` and its dependencies install as binaries with
+  no compiler present. Packages that the mirror hasn't built, such as those
+  of older Bioconductor releases, still build from source as before.
+- **A spent GitHub rate limit says so.** GitHub answers a spent limit with
+  HTTP 403, and uvr reported it as a refusal, advising a token "if the
+  repository is private", even for public ones. Locking and syncing now
+  report the rate limit, when it resets, and how to raise it: set
+  `GITHUB_PAT`, such as with `export GITHUB_PAT=$(gh auth token)`.
 
 ## v0.4.8 (2026-10-22)
 
