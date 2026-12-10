@@ -6,6 +6,7 @@ uvr brings uv-style project management to R: a `uvr.toml` manifest, a reproducib
 
 ```console
 $ uvr init my-analysis
+$ cd my-analysis
 $ uvr add ggplot2 dplyr tidymodels
 $ uvr sync
 $ uvr run analysis.R

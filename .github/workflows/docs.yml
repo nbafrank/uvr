@@ -24,7 +24,8 @@ permissions:
 
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR builds, but never an in-progress Pages deploy.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ZENSICAL_VERSION: "0.1.6"
@@ -35,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Build docs
         run: uvx "zensical@${ZENSICAL_VERSION}" build --strict --clean
@@ -46,7 +47,8 @@ jobs:
           cp docs/index.html docs/robots.txt docs/sitemap.xml _site/
           cp -r site _site/docs
 
-      - uses: actions/upload-pages-artifact@v5
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
 

@@ -2,7 +2,9 @@
 
 | Command | Description |
 |---------|-------------|
-| `uvr init [name]` | Create `uvr.toml` and `.uvr/library/` in the current directory |
+| `uvr init` | Create `uvr.toml` and `.uvr/library/` in the current directory |
+| `uvr init <name>` | Create a `<name>/` directory and initialize the project inside it |
+| `uvr init --here <name>` | Initialize in the current directory, with `<name>` as the project name |
 | `uvr init --ide=positron` | Also write `.vscode/settings.json` for Positron |
 | `uvr init --no-ide` | Skip IDE config even when an IDE is detected |
 | `uvr init --bare` | Create `uvr.toml` + `.uvr/library/` + `.gitignore` (use via `uvr run`) |
