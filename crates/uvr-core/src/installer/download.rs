@@ -364,7 +364,17 @@ async fn download_one(
         }
     };
     let mut resp_result = match send(url).await {
-        Ok(r) => r.error_for_status(),
+        Ok(r) => {
+            // A spent GitHub rate limit is a 403 like a refused token, but
+            // needs other advice; read it while the headers are still here.
+            if let Some(err) = git
+                .filter(|git| git.serves(url))
+                .and_then(|git| git.rate_limit_error(r.status(), r.headers(), url))
+            {
+                return Err(err);
+            }
+            r.error_for_status()
+        }
         Err(e) => Err(e),
     };
     // A 401/403 from a git host or a known repository is the error to

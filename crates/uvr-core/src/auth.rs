@@ -692,6 +692,73 @@ impl<'a> GitHost<'a> {
             self.denied_advice()
         )))
     }
+
+    /// The error for a GitHub response that hit a rate limit, or `None` when
+    /// the response is anything else, or comes from another host.
+    ///
+    /// GitHub answers a spent limit with 403 or 429, not 401, so without
+    /// this check the user would get [`denied_advice`](Self::denied_advice),
+    /// which tells them to set a token "if the repository is private", for
+    /// a public repository that a token would have fetched fine.
+    pub fn rate_limit_error(
+        &self,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        url: &str,
+    ) -> Option<UvrError> {
+        if !matches!(self, GitHost::GitHub) || !github_rate_limited(status, headers) {
+            return None;
+        }
+        let reset_in_minutes = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|reset| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                ((reset - now).max(0) + 59) / 60
+            });
+        let authenticated = self.credential().is_some();
+        Some(UvrError::Other(format!(
+            "GitHub returned HTTP {status} for {}: {}",
+            redact_url(url),
+            github_rate_limit_advice(authenticated, reset_in_minutes)
+        )))
+    }
+}
+
+/// Whether a GitHub response says a rate limit was hit: its primary limit
+/// sends `x-ratelimit-remaining: 0`, its secondary limits `retry-after`.
+/// A plain 403 without either is a permissions answer.
+fn github_rate_limited(status: StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    let spent = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "0");
+    spent || headers.contains_key(reqwest::header::RETRY_AFTER)
+}
+
+/// The advice part of [`GitHost::rate_limit_error`], kept pure for tests.
+fn github_rate_limit_advice(authenticated: bool, reset_in_minutes: Option<i64>) -> String {
+    let when = match reset_in_minutes {
+        Some(0) => " It resets within a minute.".to_string(),
+        Some(1) => " It resets in about a minute.".to_string(),
+        Some(m) => format!(" It resets in about {m} minutes."),
+        None => String::new(),
+    };
+    if authenticated {
+        format!("the rate limit for your token is used up.{when}")
+    } else {
+        format!(
+            "the rate limit for anonymous requests (60 an hour) is used up.{when} Set GITHUB_PAT \
+             to an access token to raise it to 5,000 an hour; with the GitHub CLI signed in, \
+             `export GITHUB_PAT=$(gh auth token)` does it."
+        )
+    }
 }
 
 /// One `machine` entry of a netrc file. No `Debug`: it holds a password.
@@ -1130,6 +1197,55 @@ pub(crate) fn test_authorization(head: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn a_spent_github_limit_is_a_rate_limit_not_a_refusal() {
+        let spent = headers(&[("x-ratelimit-remaining", "0")]);
+        assert!(github_rate_limited(StatusCode::FORBIDDEN, &spent));
+        assert!(github_rate_limited(StatusCode::TOO_MANY_REQUESTS, &spent));
+        // Secondary limits send retry-after instead.
+        let secondary = headers(&[("retry-after", "60")]);
+        assert!(github_rate_limited(StatusCode::FORBIDDEN, &secondary));
+        // A 403 with requests left is a permissions answer.
+        let left = headers(&[("x-ratelimit-remaining", "42")]);
+        assert!(!github_rate_limited(StatusCode::FORBIDDEN, &left));
+        assert!(!github_rate_limited(StatusCode::FORBIDDEN, &headers(&[])));
+        // Only 403 and 429 can mean a rate limit.
+        assert!(!github_rate_limited(StatusCode::NOT_FOUND, &spent));
+        assert!(!github_rate_limited(StatusCode::OK, &spent));
+    }
+
+    #[test]
+    fn rate_limit_error_is_github_only() {
+        let spent = headers(&[("x-ratelimit-remaining", "0")]);
+        let url = "https://gitlab.com/api/v4/projects/o%2Fr/repository/archive.tar.gz";
+        assert!(GitHost::GitLab("gitlab.com")
+            .rate_limit_error(StatusCode::FORBIDDEN, &spent, url)
+            .is_none());
+    }
+
+    #[test]
+    fn rate_limit_advice_names_the_fix() {
+        let anon = github_rate_limit_advice(false, Some(37));
+        assert!(anon.contains("anonymous requests (60 an hour)"), "{anon}");
+        assert!(anon.contains("resets in about 37 minutes"), "{anon}");
+        assert!(anon.contains("GITHUB_PAT=$(gh auth token)"), "{anon}");
+        assert!(!anon.contains("private"), "{anon}");
+
+        let token = github_rate_limit_advice(true, None);
+        assert_eq!(token, "the rate limit for your token is used up.");
+
+        assert!(github_rate_limit_advice(true, Some(1)).contains("about a minute"));
+        assert!(github_rate_limit_advice(true, Some(0)).contains("within a minute"));
+    }
 
     const VARS: &[&str] = &[
         "UVR_REPO_TOKEN_INTERNAL_PPM",
