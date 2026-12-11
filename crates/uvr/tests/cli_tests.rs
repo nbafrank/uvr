@@ -3294,6 +3294,21 @@ fn fake_r_installs(versions: &[&str]) -> TempDir {
 #[cfg(unix)]
 #[test]
 fn test_ctrl_c_during_uvr_run_is_left_to_r() {
+    ctrl_c_is_left_to_r("sleep 0.3; ");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ctrl_c_with_fast_exiting_r_keeps_its_exit_status() {
+    // R traps SIGINT and exits at once. uvr must not replace R's exit status
+    // with 130 when its own signal task wakes up after R has gone.
+    for _ in 0..10 {
+        ctrl_c_is_left_to_r("");
+    }
+}
+
+#[cfg(unix)]
+fn ctrl_c_is_left_to_r(trap_delay: &str) {
     // #327: the terminal sends Ctrl+C to the whole foreground process group.
     // R handles it (an interactive session goes back to its prompt), so uvr
     // must keep waiting for R instead of exiting and leaving R orphaned on
@@ -3312,11 +3327,12 @@ fn test_ctrl_c_during_uvr_run_is_left_to_r() {
         format!(
             "#!/bin/sh\n\
              case \"$1\" in --vanilla) echo 3.0.2; exit 0;; esac\n\
-             trap 'sleep 0.3; echo R-HANDLED-INT; exit 0' INT\n\
+             trap '{}echo R-HANDLED-INT; exit 0' INT\n\
              touch '{}'\n\
              i=0\n\
              while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n\
              exit 2\n",
+            trap_delay,
             ready.display()
         ),
     )

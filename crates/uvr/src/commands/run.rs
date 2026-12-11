@@ -192,10 +192,13 @@ pub async fn run(
 
     // R gets Ctrl+C straight from the terminal; uvr must not exit on it
     // while R is still running (#327).
-    let status = {
-        let _r_owns_ctrl_c = uvr_core::signal::ChildOwnsInterrupts::new();
-        cmd.status().context("Failed to spawn R")?
-    };
+    let r_owns_ctrl_c = uvr_core::signal::ChildOwnsInterrupts::new();
+    let status = cmd.status().context("Failed to spawn R")?;
+    // uvr does nothing more once R has exited. Keep the guard for the rest of
+    // the process: a SIGINT queued while R ran can still wake the signal task
+    // after this point, and must not replace R's exit status with 130. If
+    // spawning failed, the `?` above drops the guard as usual.
+    std::mem::forget(r_owns_ctrl_c);
     if !status.success() {
         let code = exit_code(&status);
         return Err(ScriptExitError(code).into());
