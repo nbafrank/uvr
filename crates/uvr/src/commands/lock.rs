@@ -205,62 +205,16 @@ async fn resolve_lockfile(
             .any(|s| s.is_bioc());
 
     let bioc_release: Option<String> = if has_bioc {
-        if let Some(ref bioc_ver) = project.manifest.project.bioc_version {
-            // Explicit project pin always wins — the user chose this release.
-            Some(bioc_ver.clone())
-        } else if upgrade {
-            // --upgrade re-derives fresh from the active R, ignoring the lock.
-            let r_ver = actual_r_version.as_deref().unwrap_or("4.4");
-            let derived = uvr_core::registry::bioconductor::release_for_r(client, r_ver).await;
-            if actual_r_version.is_none() {
-                tracing::warn!(
-                    "R could not be detected; Bioconductor {derived} was derived from a \
-                     default of R 4.4 and may not match your project's R. Set \
-                     `bioc_version` in uvr.toml to pin the release explicitly."
-                );
-            }
-            Some(derived)
-        } else if actual_r_version.is_none() {
-            // R couldn't be detected, so we can't validate the locked release
-            // against it — reuse the lock as-is (don't churn or warn spuriously);
-            // fall back to the derived default only if there's no lock.
-            match existing.and_then(|lf| lf.r.bioc_version.as_deref()) {
-                Some(locked) => Some(locked.to_string()),
-                None => {
-                    let derived =
-                        uvr_core::registry::bioconductor::release_for_r(client, "4.4").await;
-                    tracing::warn!(
-                        "R could not be detected and no lockfile records a Bioconductor \
-                         release; Bioconductor {derived} was derived from a default of R 4.4 \
-                         and may not match your project's R. Set `bioc_version` in uvr.toml \
-                         to pin the release explicitly."
-                    );
-                    Some(derived)
-                }
-            }
-        } else {
-            let r_ver = actual_r_version.as_deref().unwrap_or("4.4");
-            let derived = uvr_core::registry::bioconductor::release_for_r(client, r_ver).await;
-            // Reuse the lockfile's recorded Bioc release only if it still agrees
-            // with the release the active R maps to. A lock can carry a release
-            // paired with a different R — R was upgraded since locking, or the
-            // lock was written by an older uvr with a stale R→Bioc table (e.g.
-            // R 4.6 + Bioc 3.21, #119). Honoring that pulls package sources for
-            // the wrong R that fail to compile, so on mismatch we re-derive and
-            // warn rather than silently reusing it.
-            match existing.and_then(|lf| lf.r.bioc_version.as_deref()) {
-                Some(locked) if locked == derived => Some(locked.to_string()),
-                Some(locked) => {
-                    tracing::warn!(
-                        "Lockfile pins Bioconductor {locked}, but R {r_ver} uses Bioconductor \
-                         {derived}; re-resolving against {derived} (the lockfile is updated on \
-                         this run). Pin `bioc_version` in uvr.toml to force a specific release."
-                    );
-                    Some(derived.to_string())
-                }
-                None => Some(derived.to_string()),
-            }
-        }
+        Some(
+            choose_bioc_release(
+                project,
+                client,
+                upgrade,
+                existing,
+                actual_r_version.as_deref(),
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -316,7 +270,7 @@ async fn resolve_lockfile(
         tokio::join!(cran_fut, bioc_fut, git_fut, custom_fut,);
 
     let mut cran = cran_result.context("Failed to fetch CRAN index")?;
-    let bioc_opt = bioc_result?;
+    let mut bioc_opt = bioc_result?;
     let mut pre_resolved = git_result?;
     let custom_registries: Vec<CranRegistry> = custom_result?;
 
@@ -337,7 +291,6 @@ async fn resolve_lockfile(
     // for its own packages.
     // The resolver records the Bioconductor release in the lockfile so it's
     // fully self-describing (#153).
-    let resolved_bioc = bioc_opt.as_ref().map(|b| b.release());
     // Lowest resolution needs older CRAN releases, which the index lacks.
     // Each pass reports the packages it looked at without them; load those
     // and resolve again until a pass needs nothing new (#193). Highest
@@ -368,10 +321,39 @@ async fn resolve_lockfile(
                 .resolve(
                     &project.manifest,
                     actual_r_version.as_deref(),
-                    resolved_bioc,
+                    bioc_opt.as_ref().map(|b| b.release()),
                     pre_resolved.clone(),
                 )
         };
+        // A CRAN package can import a Bioconductor one (ClassComparison
+        // imports Biobase), which no `bioc = true` entry announces. When a
+        // package is missing and no Bioconductor index is loaded, load it and
+        // resolve again if it has the package.
+        if bioc_opt.is_none() {
+            if let Err(uvr_core::error::UvrError::PackageNotFound(missing)) = &result {
+                let release = choose_bioc_release(
+                    project,
+                    client,
+                    upgrade,
+                    existing,
+                    actual_r_version.as_deref(),
+                )
+                .await;
+                match BiocRegistry::fetch_release(client, &release).await {
+                    Ok(bioc) if bioc.resolve_package(missing, None).is_ok() => {
+                        tracing::info!(
+                            "{missing} is not on CRAN; resolving it from Bioconductor {release}"
+                        );
+                        bioc_opt = Some(bioc);
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(
+                        "Could not fetch the Bioconductor index to look for {missing}: {e}"
+                    ),
+                }
+            }
+        }
         let wanted = cran.take_wanted_history();
         if wanted.is_empty() {
             break result.context("Dependency resolution failed")?;
@@ -392,6 +374,73 @@ async fn resolve_lockfile(
 
     spinner.finish_and_clear();
     Ok(lockfile)
+}
+
+/// Pick the Bioconductor release to resolve against: the project's pin, else
+/// the release the active R maps to, reusing the lockfile's release while it
+/// still matches.
+async fn choose_bioc_release(
+    project: &Project,
+    client: &reqwest::Client,
+    upgrade: bool,
+    existing: Option<&Lockfile>,
+    actual_r_version: Option<&str>,
+) -> String {
+    if let Some(ref bioc_ver) = project.manifest.project.bioc_version {
+        // Explicit project pin always wins — the user chose this release.
+        bioc_ver.clone()
+    } else if upgrade {
+        // --upgrade re-derives fresh from the active R, ignoring the lock.
+        let r_ver = actual_r_version.unwrap_or("4.4");
+        let derived = uvr_core::registry::bioconductor::release_for_r(client, r_ver).await;
+        if actual_r_version.is_none() {
+            tracing::warn!(
+                "R could not be detected; Bioconductor {derived} was derived from a \
+                 default of R 4.4 and may not match your project's R. Set \
+                 `bioc_version` in uvr.toml to pin the release explicitly."
+            );
+        }
+        derived
+    } else if actual_r_version.is_none() {
+        // R couldn't be detected, so we can't validate the locked release
+        // against it — reuse the lock as-is (don't churn or warn spuriously);
+        // fall back to the derived default only if there's no lock.
+        match existing.and_then(|lf| lf.r.bioc_version.as_deref()) {
+            Some(locked) => locked.to_string(),
+            None => {
+                let derived = uvr_core::registry::bioconductor::release_for_r(client, "4.4").await;
+                tracing::warn!(
+                    "R could not be detected and no lockfile records a Bioconductor \
+                     release; Bioconductor {derived} was derived from a default of R 4.4 \
+                     and may not match your project's R. Set `bioc_version` in uvr.toml \
+                     to pin the release explicitly."
+                );
+                derived
+            }
+        }
+    } else {
+        let r_ver = actual_r_version.unwrap_or("4.4");
+        let derived = uvr_core::registry::bioconductor::release_for_r(client, r_ver).await;
+        // Reuse the lockfile's recorded Bioc release only if it still agrees
+        // with the release the active R maps to. A lock can carry a release
+        // paired with a different R — R was upgraded since locking, or the
+        // lock was written by an older uvr with a stale R→Bioc table (e.g.
+        // R 4.6 + Bioc 3.21, #119). Honoring that pulls package sources for
+        // the wrong R that fail to compile, so on mismatch we re-derive and
+        // warn rather than silently reusing it.
+        match existing.and_then(|lf| lf.r.bioc_version.as_deref()) {
+            Some(locked) if locked == derived => locked.to_string(),
+            Some(locked) => {
+                tracing::warn!(
+                    "Lockfile pins Bioconductor {locked}, but R {r_ver} uses Bioconductor \
+                     {derived}; re-resolving against {derived} (the lockfile is updated on \
+                     this run). Pin `bioc_version` in uvr.toml to force a specific release."
+                );
+                derived.to_string()
+            }
+            None => derived,
+        }
+    }
 }
 
 /// Name the manifest's sources that `exclude-newer` cannot cap, because they

@@ -4090,3 +4090,52 @@ fn test_sync_checks_installed_packages_only_with_install_system_deps() {
         .stdout(predicate::str::contains("Everything is up to date"))
         .stderr(predicate::str::contains(unverified));
 }
+
+#[test]
+fn lock_finds_a_bioc_package_a_cran_dependency_imports() {
+    // A CRAN package can import a Bioconductor one (ClassComparison imports
+    // Biobase) without any `bioc = true` entry in uvr.toml. The cached
+    // indexes and the pinned release keep this test off the network.
+    let dir = init_project("transbioc");
+    let cache = TempDir::new().unwrap();
+    fs::write(
+        cache.path().join("cran-packages.txt"),
+        "Package: cranpkg\nVersion: 1.0.0\nImports: biocdep\nNeedsCompilation: no\n",
+    )
+    .unwrap();
+    fs::write(
+        cache.path().join("bioc-3.22-bioc-packages.txt"),
+        "Package: biocdep\nVersion: 2.0.0\nNeedsCompilation: no\n",
+    )
+    .unwrap();
+    for sub in ["data-annotation", "data-experiment", "workflows"] {
+        fs::write(
+            cache.path().join(format!("bioc-3.22-{sub}-packages.txt")),
+            "",
+        )
+        .unwrap();
+    }
+    let toml_path = dir.path().join("uvr.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap().replacen(
+        "[project]\n",
+        "[project]\nbioc_version = \"3.22\"\n",
+        1,
+    );
+    fs::write(
+        &toml_path,
+        format!("{toml}\n[dependencies]\ncranpkg = \"*\"\n"),
+    )
+    .unwrap();
+
+    uvr_cmd()
+        .args(["lock"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .env_remove("UVR_REPOS")
+        .assert()
+        .success();
+    let lock = fs::read_to_string(dir.path().join("uvr.lock")).unwrap();
+    assert!(lock.contains("name = \"biocdep\""), "{lock}");
+    assert!(lock.contains("source = \"bioconductor\""), "{lock}");
+    assert!(lock.contains("bioc_version = \"3.22\""), "{lock}");
+}
