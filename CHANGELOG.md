@@ -7,6 +7,12 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`uvr lock` finds a Bioconductor package that a CRAN dependency imports.**
+  Before, the Bioconductor index loaded only when `uvr.toml` marked a
+  dependency `bioc = true`, so a CRAN package such as ClassComparison, which
+  imports Biobase, failed the lock with "Package not found". uvr now loads
+  the index when a package is missing from CRAN and resolves it from there.
+
 ## v0.4.9 (2026-12-10)
 
 Bioconductor packages install as binaries on Linux, from Posit Package
