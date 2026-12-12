@@ -4109,13 +4109,23 @@ fn lock_finds_a_bioc_package_a_cran_dependency_imports() {
     )
     .unwrap();
     for sub in ["data-annotation", "data-experiment", "workflows"] {
-        fs::write(cache.path().join(format!("bioc-3.22-{sub}-packages.txt")), "").unwrap();
+        fs::write(
+            cache.path().join(format!("bioc-3.22-{sub}-packages.txt")),
+            "",
+        )
+        .unwrap();
     }
     let toml_path = dir.path().join("uvr.toml");
-    let toml = fs::read_to_string(&toml_path)
-        .unwrap()
-        .replacen("[project]\n", "[project]\nbioc_version = \"3.22\"\n", 1);
-    fs::write(&toml_path, format!("{toml}\n[dependencies]\ncranpkg = \"*\"\n")).unwrap();
+    let toml = fs::read_to_string(&toml_path).unwrap().replacen(
+        "[project]\n",
+        "[project]\nbioc_version = \"3.22\"\n",
+        1,
+    );
+    fs::write(
+        &toml_path,
+        format!("{toml}\n[dependencies]\ncranpkg = \"*\"\n"),
+    )
+    .unwrap();
 
     uvr_cmd()
         .args(["lock"])
