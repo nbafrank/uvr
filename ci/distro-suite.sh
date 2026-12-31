@@ -25,6 +25,7 @@
 #   SKIP_STAGES          space-separated stage names to skip (default: none)
 #   EXPECT_FAIL_STAGE    stage the matrix records as unsupported here
 #   EXPECT_FAIL_MESSAGE  substring uvr must print when it refuses
+#   P3M_BINARIES_UNTIL   last day P3M built this repo (retired repos only)
 set -eu
 
 DIST="${DIST:-./dist}"
@@ -51,6 +52,7 @@ SYSREQS_PKG="${SYSREQS_PKG:-xml2}"
 SKIP_STAGES="${SKIP_STAGES:-}"
 EXPECT_FAIL_STAGE="${EXPECT_FAIL_STAGE:-}"
 EXPECT_FAIL_MESSAGE="${EXPECT_FAIL_MESSAGE:-}"
+P3M_BINARIES_UNTIL="${P3M_BINARIES_UNTIL:-}"
 R_LATEST="${R_VERSIONS##* }"
 # Where the tree is mounted; stages cd into scratch projects and back.
 ROOT="$(pwd)"
@@ -145,7 +147,19 @@ pm_refresh() {
                 echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99-uvr-snapshot
             fi
             apt-get update ;;
-        zypper) zypper --non-interactive --gpg-auto-import-keys refresh ;;
+        zypper)
+            # download.opensuse.org regularly fails a refresh for one repo
+            # ("Failed to retrieve new repository metadata", exit 4: #360,
+            # #362). Retry, and if one repo still fails, carry on: install
+            # fails loudly anyway if it needs a package from that repo.
+            for attempt in 1 2 3; do
+                if zypper --non-interactive --gpg-auto-import-keys refresh; then
+                    return 0
+                fi
+                note "zypper refresh failed (attempt $attempt of 3)"
+                [ "$attempt" = 3 ] || sleep $((attempt * 20))
+            done
+            note "continuing with the repositories that did refresh" ;;
         pacman) pacman -Sy --noconfirm ;;
         *) : ;;
     esac
@@ -341,6 +355,16 @@ elif ! skipped binary; then
     rm -rf "$work" && mkdir -p "$work" && cd "$work"
     "$UVR" init --here binary-smoke --r-version "$R_LATEST"
     printf 'library(%s); cat("binary-smoke-ok\\n")\n' "$BINARY_PKG" > check.R
+    # Posit retires old distro repos: binaries built before the cut stay, and
+    # every later release serves source (bookworm from 2026-12, after jsonlite
+    # 2.1.0 shipped). uvr's fallback to source is right there, but this image
+    # has no compiler on purpose. Resolve as of the last day the repo still
+    # built, so the lock takes that day's P3M snapshot (#194) and the stage
+    # still proves a binary install, not Posit's build queue.
+    if [ -n "$P3M_BINARIES_UNTIL" ]; then
+        note "P3M stopped building this repo; resolving as of $P3M_BINARIES_UNTIL"
+        printf '\n[resolution]\nexclude-newer = "%s"\n' "$P3M_BINARIES_UNTIL" >> uvr.toml
+    fi
     "$UVR" add "$BINARY_PKG"
     "$UVR" run check.R
     cd "$ROOT"
