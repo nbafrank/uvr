@@ -4172,3 +4172,89 @@ fn lock_finds_a_bioc_package_a_cran_dependency_imports() {
         .failure();
     assert!(!dir.path().join("uvr.lock").exists());
 }
+
+#[test]
+fn add_marks_a_package_locked_from_bioconductor_as_bioc() {
+    // Once the lock holds a Bioconductor package that a CRAN dependency
+    // imports, the index is loaded, so `uvr add biocother` without `--bioc`
+    // resolves it from Bioconductor. uvr.toml must then say `bioc = true`,
+    // and the lock must stay usable with `--frozen`.
+    let dir = init_project("addbioc");
+    let cache = TempDir::new().unwrap();
+    fs::write(
+        cache.path().join("cran-packages.txt"),
+        "Package: cranpkg\nVersion: 1.0.0\nImports: biocdep\nNeedsCompilation: no\n",
+    )
+    .unwrap();
+    fs::write(
+        cache.path().join("bioc-3.22-bioc-packages.txt"),
+        "Package: biocdep\nVersion: 2.0.0\nNeedsCompilation: no\n\n\
+         Package: biocother\nVersion: 3.0.0\nNeedsCompilation: no\n",
+    )
+    .unwrap();
+    for sub in ["data-annotation", "data-experiment", "workflows"] {
+        fs::write(
+            cache.path().join(format!("bioc-3.22-{sub}-packages.txt")),
+            "",
+        )
+        .unwrap();
+    }
+    let toml_path = dir.path().join("uvr.toml");
+    let toml = fs::read_to_string(&toml_path).unwrap().replacen(
+        "[project]\n",
+        "[project]\nbioc_version = \"3.22\"\n",
+        1,
+    );
+    fs::write(
+        &toml_path,
+        format!("{toml}\n[dependencies]\ncranpkg = \"*\"\n"),
+    )
+    .unwrap();
+    uvr_cmd()
+        .args(["lock"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .env_remove("UVR_REPOS")
+        .assert()
+        .success();
+
+    uvr_cmd()
+        .args(["add", "biocother", "--no-install"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", cache.path())
+        .env_remove("UVR_REPOS")
+        .assert()
+        .success();
+    let manifest = fs::read_to_string(&toml_path).unwrap();
+    assert!(manifest.contains("bioc = true"), "{manifest}");
+    let lock = fs::read_to_string(dir.path().join("uvr.lock")).unwrap();
+    assert!(lock.contains("name = \"biocother\""), "{lock}");
+
+    // Without any index or network, a second lock can only succeed by
+    // reusing the lockfile, which needs the frozen-lock check to accept it.
+    let empty_cache = TempDir::new().unwrap();
+    uvr_cmd()
+        .args(["lock"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", empty_cache.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env_remove("UVR_REPOS")
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(dir.path().join("uvr.lock")).unwrap(),
+        lock
+    );
+    // `sync --frozen` may still fail here on the install, which needs R and
+    // the network, but never on the lock check.
+    uvr_cmd()
+        .args(["sync", "--frozen"])
+        .current_dir(dir.path())
+        .env("UVR_CACHE_DIR", empty_cache.path())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env_remove("UVR_REPOS")
+        .assert()
+        .stderr(predicate::str::contains("run `uvr lock`").not());
+}

@@ -2231,24 +2231,9 @@ fn validate_locked_manifest(project: &Project, lockfile: &Lockfile) -> Result<()
         }
     }
     // A CRAN package may import a Bioconductor one, so the lock can hold
-    // Bioconductor packages that uvr.toml does not name. A direct dependency
-    // from Bioconductor still needs `bioc = true` (#118).
-    for (name, spec) in manifest
-        .dependencies
-        .iter()
-        .chain(manifest.dev_dependencies.iter())
-    {
-        if !spec.is_bioc()
-            && lockfile
-                .get_package(name)
-                .is_some_and(|p| p.source == uvr_core::lockfile::PackageSource::Bioconductor)
-        {
-            anyhow::bail!(
-                "uvr.lock resolves {name} from Bioconductor, but uvr.toml does not mark it \
-                 `bioc = true`; run `uvr lock`"
-            );
-        }
-    }
+    // Bioconductor packages that uvr.toml does not name. Once the Bioconductor
+    // index is loaded, a direct dependency without `bioc = true` can resolve
+    // from there too; `uvr lock` writes such locks, so accept them.
     if let Some(req) = manifest.project.r_version.as_deref() {
         if looks_like_version(&lockfile.r.version) {
             // Same reading of a bare version as R selection (#320).
@@ -3501,14 +3486,13 @@ mod tests {
     }
 
     #[test]
-    fn frozen_lock_rejects_a_direct_bioconductor_package_without_bioc() {
+    fn frozen_lock_accepts_a_direct_bioconductor_package_without_bioc() {
+        // `uvr lock` resolves a direct dependency without `bioc = true` from
+        // Bioconductor once the index is loaded, so `--frozen` must accept it.
         let temp = tempfile::TempDir::new().unwrap();
         let (project, mut lock) = transitive_bioc_project(&temp, None);
         lock.packages[0].source = PackageSource::Bioconductor;
-        assert!(validate_frozen_lock(&project, &lock)
-            .unwrap_err()
-            .to_string()
-            .contains("does not mark it `bioc = true`"));
+        validate_frozen_lock(&project, &lock).unwrap();
     }
 
     #[test]
