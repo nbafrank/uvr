@@ -450,7 +450,7 @@ fn parse_description_dep_fields(
                 if crate::resolver::is_base_package(&d.name) {
                     continue;
                 }
-                match d.req.as_ref().map(|r| r.to_string()) {
+                match d.constraint {
                     None => {
                         if !deps.iter().any(|e| e.name == d.name) {
                             deps.push(Dep {

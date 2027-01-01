@@ -7,6 +7,12 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`uvr lock` accepts a dependency constraint with a 4-component version.**
+  A constraint such as `cluster (>= 2.1.8.2)` or `coda (>= 0.19-4.1)` was
+  normalized twice, read as 2.1.8.4.2, and rejected every available version,
+  so packages such as wilson and DynNom failed the lock. The constraint now
+  keeps R's form until it is compared.
+
 ## v0.4.9 (2026-12-10)
 
 Bioconductor packages install as binaries on Linux, from Posit Package
