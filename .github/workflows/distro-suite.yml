@@ -171,6 +171,9 @@ jobs:
           # Absent `expect` yields empty strings, which disables it.
           EXPECT_FAIL_STAGE: ${{ matrix.entry.expect.stage }}
           EXPECT_FAIL_MESSAGE: ${{ matrix.entry.expect.message }}
+          # Set for repos Posit no longer builds: the binary stage resolves as
+          # of that date. Absent, it yields an empty string.
+          P3M_BINARIES_UNTIL: ${{ matrix.entry.p3m.binaries_until }}
         run: |
           docker run --rm \
             -v "$PWD:/work" -w /work \
@@ -180,6 +183,7 @@ jobs:
             -e "SKIP_STAGES=${SKIP_STAGES}" \
             -e "EXPECT_FAIL_STAGE=${EXPECT_FAIL_STAGE}" \
             -e "EXPECT_FAIL_MESSAGE=${EXPECT_FAIL_MESSAGE}" \
+            -e "P3M_BINARIES_UNTIL=${P3M_BINARIES_UNTIL}" \
             "${{ matrix.entry.image }}" \
             sh ci/distro-suite.sh
 

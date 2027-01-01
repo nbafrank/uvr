@@ -85,7 +85,7 @@ impl CranPackageEntry {
             .filter(|d| !is_base_package(&d.name))
             .map(|d| Dep {
                 name: d.name.clone(),
-                constraint: d.req.as_ref().map(|r| r.to_string()),
+                constraint: d.constraint.clone(),
             })
             .collect()
     }
@@ -118,6 +118,13 @@ impl CranPackageEntry {
 pub struct DepConstraint {
     pub name: String,
     pub req: Option<VersionReq>,
+    /// The constraint as the DESCRIPTION writes it, without whitespace
+    /// (`">=2.1.8.2"`), set whenever `req` is.
+    ///
+    /// Pass this on rather than `req.to_string()`. `req` holds the normalized
+    /// form (`">=2.1.8-4.2"`), and [`parse_version_req`] normalizes again, which
+    /// turns a 4-component version into a 5-component one (`2.1.8.4.2`).
+    pub constraint: Option<String>,
 }
 
 /// Parsed `Built:` field from a CRAN PACKAGES entry. Present on binary
@@ -952,11 +959,19 @@ pub fn parse_dep_field(s: &str) -> Vec<DepConstraint> {
                         None
                     }
                 };
-                Some(DepConstraint { name, req })
+                let constraint = req
+                    .as_ref()
+                    .map(|_| constraint_str.split_whitespace().collect::<String>());
+                Some(DepConstraint {
+                    name,
+                    req,
+                    constraint,
+                })
             } else {
                 Some(DepConstraint {
                     name: part.to_string(),
                     req: None,
+                    constraint: None,
                 })
             }
         })
@@ -1052,6 +1067,31 @@ MD5sum: def789
         // A valid version on the same shape still parses.
         let ok = "Package: fine\nVersion: 1.2.3\nMD5sum: abc\n";
         assert!(parse_dcf_block(ok).is_some());
+    }
+
+    #[test]
+    fn four_component_constraint_is_passed_on_as_written() {
+        // A dependency's constraint is parsed again by the resolver, so it must
+        // stay in R's form: the normalized `>=2.1.8-4.2` would parse as
+        // 2.1.8.4.2 and reject cluster 2.1.8.3.
+        let dcf = "Package: cluster\nVersion: 2.1.8.3\nMD5sum: a\n\n\
+                   Package: coda\nVersion: 0.19-4.1\nMD5sum: b\n\n\
+                   Package: wilson\nVersion: 2.4.4\n\
+                   Imports: cluster (>= 2.1.8.2), coda (>= 0.19-4.1)\nMD5sum: c\n";
+        let index = parse_packages_gz(dcf).unwrap();
+        let deps = index.get_best("wilson", None).unwrap().requires_as_deps();
+        let constraint = |name: &str| {
+            deps.iter()
+                .find(|d| d.name == name)
+                .and_then(|d| d.constraint.clone())
+                .unwrap()
+        };
+        assert_eq!(constraint("cluster"), ">=2.1.8.2");
+        assert_eq!(constraint("coda"), ">=0.19-4.1");
+        assert!(index
+            .get_best("cluster", Some(&constraint("cluster")))
+            .is_ok());
+        assert!(index.get_best("coda", Some(&constraint("coda"))).is_ok());
     }
 
     #[test]

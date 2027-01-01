@@ -1,0 +1,76 @@
+[project]
+site_name = "uvr"
+site_description = "A fast R package and project manager, written in Rust."
+site_url = "https://nbafrank.github.io/uvr/docs/"
+repo_url = "https://github.com/nbafrank/uvr"
+repo_name = "nbafrank/uvr"
+edit_uri = "edit/main/docs/"
+docs_dir = "docs"
+site_dir = "site"
+
+# The landing page (index.html, robots.txt, sitemap.xml) is published at the
+# site root by .github/workflows/docs.yml; design notes and drafts stay out.
+exclude_docs = """
+/index.html
+/robots.txt
+/sitemap.xml
+/design/
+/superpowers/
+/reddit-*.md
+"""
+
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    "getting-started/installation.md",
+    "getting-started/first-steps.md",
+    "getting-started/features.md",
+  ] },
+  { "Guides" = [
+    "guides/scripts.md",
+    "guides/ci.md",
+    "guides/migrating-from-renv.md",
+  ] },
+  { "Concepts" = [
+    "concepts/projects.md",
+    "concepts/resolution.md",
+    "concepts/r-versions.md",
+    "concepts/authentication.md",
+    "concepts/activation.md",
+    "concepts/system-dependencies.md",
+  ] },
+  { "Reference" = [
+    "reference/cli.md",
+    "reference/settings.md",
+    "reference/environment.md",
+    "reference/platforms.md",
+    "reference/doctor.md",
+  ] },
+  { "About" = [
+    "rationale.md",
+    "benchmarks.md",
+  ] },
+]
+
+[project.theme]
+features = [
+  "navigation.tabs",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.footer",
+  "content.code.copy",
+  "content.action.edit",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"

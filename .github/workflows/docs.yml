@@ -1,0 +1,67 @@
+# Builds the documentation with Zensical and publishes it to GitHub Pages:
+# the landing page (docs/index.html) at the site root, the docs under /docs/.
+# Pull requests only build, so broken links and nav entries fail early.
+#
+# Requires Settings -> Pages -> Source = "GitHub Actions".
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "zensical.toml"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "zensical.toml"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  # Cancel superseded PR builds, but never an in-progress Pages deploy.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ZENSICAL_VERSION: "0.1.6"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Build docs
+        run: uvx "zensical@${ZENSICAL_VERSION}" build --strict --clean
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp docs/index.html docs/robots.txt docs/sitemap.xml _site/
+          cp -r site _site/docs
+
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

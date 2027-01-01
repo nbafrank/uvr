@@ -106,7 +106,8 @@
       },
       "p3m": {
         "slug": "debian-12",
-        "codename": "bookworm"
+        "codename": "bookworm",
+        "binaries_until": "2026-12-15"
       },
       "sysreqs": {
         "distribution": "debian",

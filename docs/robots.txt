@@ -2,3 +2,4 @@ User-agent: *
 Allow: /
 
 Sitemap: https://nbafrank.github.io/uvr/sitemap.xml
+Sitemap: https://nbafrank.github.io/uvr/docs/sitemap.xml

@@ -8,3 +8,6 @@
 benchmarks/bench-results.json
 /dist/
 .claude/
+/site/
+/_site/
+/.cache/

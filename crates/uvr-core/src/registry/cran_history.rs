@@ -216,11 +216,11 @@ mod tests {
         deps.sort();
         // methods is a base package; Suggests is not a dependency. A
         // constraint with an embedded line break, in either spelling, still
-        // binds.
+        // binds, and keeps the version as the DESCRIPTION writes it.
         assert_eq!(
             deps,
             [
-                ("rlang".to_string(), Some(">=0.4.0".to_string())),
+                ("rlang".to_string(), Some(">=0.4".to_string())),
                 ("scales".to_string(), Some(">=1.2.0".to_string()))
             ]
         );
