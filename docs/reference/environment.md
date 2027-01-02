@@ -57,4 +57,5 @@ See [Authentication](../concepts/authentication.md) for how names are formed and
 | Variable | Description |
 |---|---|
 | `UVR_PROGRESS` | `always` (or `1`, `true`) draws progress bars even without a terminal; `never` (or `0`, `false`) hides them. Detects a terminal by default. |
+| `UVR_ASCII` | Set to any value to use ASCII instead of Unicode for status symbols, progress bars and trees. Already the default when stderr is not a terminal or color is off. |
 | `NO_COLOR` | Turn off colored output. |
