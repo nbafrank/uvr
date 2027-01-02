@@ -257,7 +257,41 @@ pub async fn run(
         }
         return Err(e).context("Failed to resolve dependencies after add");
     }
-    let lockfile = resolve_result.unwrap();
+    let mut lockfile = resolve_result.unwrap();
+
+    // With the Bioconductor index loaded (a `bioc = true` dependency, or a
+    // Bioconductor package a CRAN dependency imports), a package added
+    // without `--bioc` can resolve from Bioconductor. Mark it `bioc = true`
+    // so uvr.toml says where it comes from, as the fallback above does.
+    let from_bioc: Vec<(String, DependencySpec)> = parsed
+        .iter()
+        .filter(|(name, spec)| {
+            !spec.is_bioc()
+                && spec.git().is_none()
+                && spec.url().is_none()
+                && spec.path().is_none()
+                && lockfile
+                    .get_package(name)
+                    .is_some_and(|p| p.source == uvr_core::lockfile::PackageSource::Bioconductor)
+        })
+        .cloned()
+        .collect();
+    if !from_bioc.is_empty() {
+        for (name, spec) in &from_bioc {
+            ui::bullet_dim(format!(
+                "'{name}' resolved from Bioconductor; marking it `bioc = true` in uvr.toml."
+            ));
+            project
+                .manifest
+                .add_dep(name.clone(), bioc_fallback_spec(spec), dev);
+        }
+        project
+            .save_manifest()
+            .context("Failed to write uvr.toml")?;
+        lockfile = crate::commands::lock::resolve_and_lock_with(&project, false, resolution)
+            .await
+            .context("Failed to resolve dependencies after add")?;
+    }
 
     if no_install {
         ui::bullet_dim("Skipped install (--no-install). Run `uvr sync` to install.");

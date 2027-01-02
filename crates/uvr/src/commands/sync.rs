@@ -2219,21 +2219,21 @@ fn validate_locked_manifest(project: &Project, lockfile: &Lockfile) -> Result<()
         .values()
         .chain(manifest.dev_dependencies.values())
         .any(|s| s.is_bioc());
+    let lock_has_bioc = lockfile
+        .packages
+        .iter()
+        .any(|p| p.source == uvr_core::lockfile::PackageSource::Bioconductor);
     if let Some(release) = manifest.project.bioc_version.as_deref() {
-        if has_bioc && lockfile.r.bioc_version.as_deref() != Some(release) {
+        if (has_bioc || lock_has_bioc) && lockfile.r.bioc_version.as_deref() != Some(release) {
             anyhow::bail!(
                 "The locked Bioconductor release differs from the manifest; run `uvr lock`"
             );
         }
     }
-    if !has_bioc
-        && lockfile
-            .packages
-            .iter()
-            .any(|p| p.source == uvr_core::lockfile::PackageSource::Bioconductor)
-    {
-        anyhow::bail!("uvr.lock contains Bioconductor packages but the manifest has no Bioconductor dependency; run `uvr lock`");
-    }
+    // A CRAN package may import a Bioconductor one, so the lock can hold
+    // Bioconductor packages that uvr.toml does not name. Once the Bioconductor
+    // index is loaded, a direct dependency without `bioc = true` can resolve
+    // from there too; `uvr lock` writes such locks, so accept them.
     if let Some(req) = manifest.project.r_version.as_deref() {
         if looks_like_version(&lockfile.r.version) {
             // Same reading of a bare version as R selection (#320).
@@ -3433,6 +3433,66 @@ mod tests {
             packages: vec![pkg],
         };
         assert!(validate_frozen_lock(&project, &lock).is_err());
+    }
+
+    /// A project whose CRAN dependency `cranpkg` imports the Bioconductor
+    /// package `biocdep`.
+    fn transitive_bioc_project(
+        temp: &tempfile::TempDir,
+        bioc_version: Option<&str>,
+    ) -> (Project, Lockfile) {
+        let mut manifest = uvr_core::manifest::Manifest::new("test", None);
+        manifest.project.bioc_version = bioc_version.map(Into::into);
+        manifest.add_dep(
+            "cranpkg".into(),
+            uvr_core::manifest::DependencySpec::Version("*".into()),
+            false,
+        );
+        manifest.write(&temp.path().join("uvr.toml")).unwrap();
+        let project = Project::find(temp.path()).unwrap();
+        let mut cranpkg = locked_pkg("cranpkg", "1.0.0", "https://cran.example/cranpkg.tar.gz");
+        cranpkg.requires = vec!["biocdep".into()];
+        let mut biocdep = locked_pkg("biocdep", "2.0.0", "https://bioc.example/biocdep.tar.gz");
+        biocdep.source = PackageSource::Bioconductor;
+        let lock = Lockfile {
+            manifest_fingerprint: Some(manifest.lock_fingerprint().unwrap()),
+            r: RVersionPin {
+                version: "*".into(),
+                bioc_version: Some("3.22".into()),
+                resolved_as_of: None,
+            },
+            packages: vec![cranpkg, biocdep],
+        };
+        (project, lock)
+    }
+
+    #[test]
+    fn frozen_lock_accepts_a_transitive_bioconductor_package() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (project, lock) = transitive_bioc_project(&temp, Some("3.22"));
+        validate_frozen_lock(&project, &lock).unwrap();
+    }
+
+    #[test]
+    fn frozen_lock_checks_the_release_of_a_transitive_bioconductor_package() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (project, mut lock) = transitive_bioc_project(&temp, Some("3.22"));
+        lock.manifest_fingerprint = None;
+        lock.r.bioc_version = Some("3.21".into());
+        assert!(validate_frozen_lock(&project, &lock)
+            .unwrap_err()
+            .to_string()
+            .contains("Bioconductor release differs"));
+    }
+
+    #[test]
+    fn frozen_lock_accepts_a_direct_bioconductor_package_without_bioc() {
+        // `uvr lock` resolves a direct dependency without `bioc = true` from
+        // Bioconductor once the index is loaded, so `--frozen` must accept it.
+        let temp = tempfile::TempDir::new().unwrap();
+        let (project, mut lock) = transitive_bioc_project(&temp, None);
+        lock.packages[0].source = PackageSource::Bioconductor;
+        validate_frozen_lock(&project, &lock).unwrap();
     }
 
     #[test]

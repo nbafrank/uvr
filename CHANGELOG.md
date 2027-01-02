@@ -7,6 +7,14 @@ release page on GitHub. Issue numbers reference https://github.com/nbafrank/uvr/
 
 Pure tracking section — fixes and small features land here between tags.
 
+- **`uvr lock` finds a Bioconductor package that a CRAN dependency imports.**
+  Before, the Bioconductor index loaded only when `uvr.toml` marked a
+  dependency `bioc = true`, so a CRAN package such as ClassComparison, which
+  imports Biobase, failed the lock with "Package not found". uvr now loads
+  the index when a package is missing from CRAN and resolves it from there,
+  and `uvr sync --frozen` accepts the resulting lockfile. `uvr add` writes
+  `bioc = true` for a package it locks from Bioconductor.
+
 - **`uvr lock` accepts a dependency constraint with a 4-component version.**
   A constraint such as `cluster (>= 2.1.8.2)` or `coda (>= 0.19-4.1)` was
   normalized twice, read as 2.1.8.4.2, and rejected every available version,
